@@ -14,6 +14,10 @@ const USAGE: i32 = 2;
 /// `ExitCode::FAILURE`.
 const FAILURE: i32 = 1;
 
+/// How long a run that refuses to start may take before it counts as hung. It measures nothing
+/// about `serve`, which exits in milliseconds; it only stops a hung run from blocking the suite.
+const HANG_GUARD: Duration = Duration::from_secs(30);
+
 fn code(status: ExitStatus) -> Option<i32> {
     status.code()
 }
@@ -104,7 +108,7 @@ fn serve_refuses_a_non_loopback_address() {
         .spawn()
         .expect("mintswarm-server starts");
     let mut stderr = child.stderr.take().expect("stderr is piped");
-    let status = wait_bounded(&mut child, Duration::from_secs(5)).expect("serve exits at once");
+    let status = wait_bounded(&mut child, HANG_GUARD).expect("serve exits without hanging");
     assert_eq!(code(status), Some(FAILURE));
     let mut text = String::new();
     std::io::Read::read_to_string(&mut stderr, &mut text).expect("stderr reads");
@@ -117,6 +121,8 @@ fn serve_waiting_for_the_database_stops_on_sigterm() {
     write_config(dir.path(), "127.0.0.1:0");
     let mut child = in_dir(dir.path())
         .arg("serve")
+        .args(["--watch-listen", "127.0.0.1:0"])
+        .env("MSW_WEBHOOK_SECRET", "it's a secret to everybody")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -132,6 +138,81 @@ fn serve_waiting_for_the_database_stops_on_sigterm() {
     let status =
         wait_bounded(&mut child, Duration::from_secs(5)).expect("serve stops within 5 seconds");
     assert_eq!(code(status), Some(0), "a stop exits 0");
+}
+
+/// Runs `serve` in a fresh directory with a loopback `listen`, the secret set and `args`, and
+/// gives its exit code and stderr, once it exits within [`HANG_GUARD`].
+fn serve_with(args: &[&str]) -> (Option<i32>, String) {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    write_config(dir.path(), "127.0.0.1:0");
+    let mut child = in_dir(dir.path())
+        .arg("serve")
+        .args(args)
+        .env("MSW_WEBHOOK_SECRET", "it's a secret to everybody")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("mintswarm-server starts");
+    let mut stderr = child.stderr.take().expect("stderr is piped");
+    let status = wait_bounded(&mut child, HANG_GUARD).expect("serve exits without hanging");
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut stderr, &mut text).expect("stderr reads");
+    (code(status), text)
+}
+
+#[test]
+fn serve_refuses_a_watch_address_that_is_not_loopback() {
+    for host in ["0.0.0.0", "192.0.2.1"] {
+        let port = closed_port();
+        let (code, stderr) = serve_with(&["--watch-listen", &format!("{host}:{port}")]);
+        assert_eq!(code, Some(FAILURE), "{host}: {stderr}");
+        assert!(stderr.contains("loopback"), "{host}: {stderr}");
+        assert!(
+            TcpStream::connect(("127.0.0.1", port)).is_err(),
+            "{host}: nothing listens on {port}"
+        );
+    }
+}
+
+#[test]
+fn serve_refuses_zero_or_unlimited_retention_at_start() {
+    for (args, expected) in [
+        (["--retention-age", "0s"], FAILURE),
+        (["--retention-events", "0"], FAILURE),
+        (["--retention-events", "unlimited"], USAGE),
+    ] {
+        let (code, stderr) = serve_with(&args);
+        assert_eq!(code, Some(expected), "{args:?}: {stderr}");
+        assert!(!stderr.contains("listening on"), "{args:?}: {stderr}");
+    }
+}
+
+#[test]
+fn serve_refuses_an_age_without_a_known_unit_as_usage() {
+    for age in ["7é", "7", "d", "7w"] {
+        let (code, stderr) = serve_with(&["--retention-age", age]);
+        assert_eq!(code, Some(USAGE), "{age}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{age}: {stderr}");
+    }
+}
+
+#[test]
+fn serve_help_lists_the_watch_options_and_one_config() {
+    let help = stdout_of(&["serve", "--help"]);
+    for wanted in [
+        "--watch-listen",
+        "--self-login",
+        "--retention-age",
+        "--retention-events",
+        "[default: 7d]",
+        "[default: 10000]",
+        "--config",
+    ] {
+        assert!(help.contains(wanted), "serve --help lists {wanted}: {help}");
+    }
+    assert_eq!(help.matches("--config").count(), 1, "{help}");
+    assert!(!help.contains("--database"), "{help}");
 }
 
 fn stdout_of(args: &[&str]) -> String {

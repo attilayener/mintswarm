@@ -6,7 +6,9 @@
 
 #![cfg(test)]
 
-use mintswarm_config::{GatesSummary, ReviewClear, load_repo_config, parse_yaml};
+use mintswarm_config::{
+    DependencyReview, GatesSummary, ReviewClear, Stage, load_repo_config, parse_yaml,
+};
 use mintswarm_domain::field::LabelPattern;
 use serde_json::{Value, json};
 
@@ -44,7 +46,7 @@ fn variant(change: impl FnOnce(&mut Value)) -> String {
     serde_json::to_string_pretty(&config).expect("a JSON value serialises") + "\n"
 }
 
-const APPROVAL: &str = "/pipeline/plan_approval";
+const APPROVAL: &str = "/pipeline/plan/approval";
 const LANDING: &str = "/pipeline/landing";
 
 type Change = Box<dyn FnOnce(&mut Value)>;
@@ -61,6 +63,39 @@ fn factor(value: Value) -> Change {
     Box::new(move |c| set(c, &format!("{LANDING}/footprint"), "lines_factor", value))
 }
 
+/// The config as `plan-approval/selftest.py` `old_shape` writes it: the shape before the stage
+/// blocks, which the loader refuses at its first old top-level key.
+fn old_shape(config: &mut Value) {
+    let pipeline = object(config, "/pipeline");
+    let mut stages = serde_json::Map::new();
+    for name in ["assess", "gates", "landing"] {
+        let block = pipeline[name].as_object_mut().expect("a block");
+        if let Some(agent) = block.remove("agent") {
+            stages.insert(name.to_owned(), agent);
+        }
+    }
+    let default = pipeline.remove("agent").expect("pipeline.agent");
+    let design = pipeline.remove("design").expect("pipeline.design");
+    let gates = pipeline.remove("gates").expect("pipeline.gates");
+    let mut approval = pipeline.remove("plan").expect("pipeline.plan")["approval"].clone();
+    approval["non_production"] = pipeline.remove("non_production").expect("non_production");
+    pipeline.insert("plan_approval".to_owned(), approval);
+    let review = pipeline["review"].as_object_mut().expect("pipeline.review");
+    let dependencies = review.remove("dependencies").expect("dependencies");
+    pipeline.insert("dependencies".to_owned(), json!({"review": dependencies}));
+    for key in ["reviewers", "clear"] {
+        let value = pipeline.remove(key).expect("a shared key");
+        pipeline["review"][key] = value;
+    }
+    let top = object(config, "");
+    top.insert(
+        "agents".to_owned(),
+        json!({"default": default, "stages": stages}),
+    );
+    top.insert("design".to_owned(), design);
+    top.insert("gates".to_owned(), gates);
+}
+
 /// The `config` variants `plan-approval/selftest.py` `build_commits` builds and the floor rejects:
 /// those `check_unusable_input` lists, with `MIN_CONFIDENCE_INVALID`, `SIZE_INVALID` and
 /// `REMOVED_LIMIT`.
@@ -68,8 +103,9 @@ fn plan_approval_rejected() -> Vec<(&'static str, Change)> {
     vec![
         (
             "no-plan-approval",
-            Box::new(|c| remove(c, "/pipeline", "plan_approval")),
+            Box::new(|c| remove(c, "/pipeline/plan", "approval")),
         ),
+        ("old-shape", Box::new(old_shape)),
         ("unknown-key", approval_update("extra", json!(true))),
         (
             "mode-sometimes",
@@ -126,11 +162,11 @@ fn plan_approval_rejected() -> Vec<(&'static str, Change)> {
         ),
         (
             "non-production-string",
-            approval_update("non_production", json!("**/tests/**")),
+            Box::new(|c| set(c, "/pipeline", "non_production", json!("**/tests/**"))),
         ),
         (
             "non-production-numbers",
-            approval_update("non_production", json!([1])),
+            Box::new(|c| set(c, "/pipeline", "non_production", json!([1]))),
         ),
         (
             "limit-new-dependencies",
@@ -156,10 +192,10 @@ fn plan_approval_rejected() -> Vec<(&'static str, Change)> {
 #[test]
 fn plan_approval_selftest_variants_rejected() {
     let variants = plan_approval_rejected();
-    // Seven named in `check_unusable_input`, the four of `MIN_CONFIDENCE_INVALID`, the eight of
+    // Eight named in `check_unusable_input`, the four of `MIN_CONFIDENCE_INVALID`, the eight of
     // `SIZE_INVALID` and the two of `REMOVED_LIMIT`; `variant_names_match_selftests` checks the
     // names.
-    assert_eq!(variants.len(), 21);
+    assert_eq!(variants.len(), 22);
     for (name, change) in variants {
         let text = variant(change);
         let got = load_repo_config(&text);
@@ -175,6 +211,7 @@ fn landing_rejected() -> Vec<(&'static str, Change)> {
             "no-landing",
             Box::new(|c| remove(c, "/pipeline", "landing")),
         ),
+        ("old-shape", Box::new(old_shape)),
         (
             "landing-null",
             Box::new(|c| set(c, "/pipeline", "landing", Value::Null)),
@@ -240,9 +277,9 @@ fn landing_rejected() -> Vec<(&'static str, Change)> {
 #[test]
 fn landing_selftest_variants_rejected() {
     let variants = landing_rejected();
-    // The 21 rejected `variant(...)` calls of `landing/floor-selftest.py` `build_commits`;
+    // The 22 rejected `variant(...)` calls of `landing/floor-selftest.py` `build_commits`;
     // `variant_names_match_selftests` checks the names.
-    assert_eq!(variants.len(), 21);
+    assert_eq!(variants.len(), 22);
     for (name, change) in variants {
         let mut text = variant(change);
         // As the self-test splices raw text in place of a placeholder string.
@@ -295,16 +332,16 @@ fn plan_approval_accepted() -> Vec<(&'static str, Change)> {
         ),
         (
             "tested",
-            Box::new(|c| set(c, "/gates", "tests", json!("cargo test"))),
+            Box::new(|c| set(c, "/pipeline/gates", "tests", json!("cargo test"))),
         ),
         (
             "untested",
-            Box::new(|c| set(c, "/gates", "tests", json!("none"))),
+            Box::new(|c| set(c, "/pipeline/gates", "tests", json!("none"))),
         ),
         (
             "cd-gates",
             Box::new(|c| {
-                let run = at(c, "/gates/run").as_array_mut().expect("a list");
+                let run = at(c, "/pipeline/gates/run").as_array_mut().expect("a list");
                 run.push(json!({"name": "web-script", "command": "cd ./web && bash x.sh"}));
                 run.push(json!({"name": "nested-script", "command": "cd ./web && cd ./apps && bash y.sh"}));
             }),
@@ -384,11 +421,11 @@ fn unknown_key_names_path() {
             Box::new(|c| set(c, "/components/domain", "extra", json!("x"))),
         ),
         (
-            "pipeline.plan_approval.extra",
+            "pipeline.plan.approval.extra",
             approval_update("extra", json!(true)),
         ),
         (
-            "pipeline.plan_approval.limits_by_component.docs.size",
+            "pipeline.plan.approval.limits_by_component.docs.size",
             approval_update("limits_by_component", json!({"docs": {"size": 1}})),
         ),
         (
@@ -396,19 +433,26 @@ fn unknown_key_names_path() {
             Box::new(|c| set(c, &format!("{LANDING}/footprint"), "files_factor", json!(2))),
         ),
         (
-            "agents.stages.implment",
-            Box::new(|c| set(c, "/agents/stages", "implment", json!({"model": "sonnet"}))),
-        ),
-        (
-            "gates.run[0].nme",
-            Box::new(|c| set(c, "/gates/run/0", "nme", json!("x"))),
-        ),
-        (
-            "gates.report.converters.x.extra",
+            "pipeline.implment",
             Box::new(|c| {
                 set(
                     c,
-                    "/gates/report",
+                    "/pipeline",
+                    "implment",
+                    json!({"agent": {"model": "sonnet"}}),
+                )
+            }),
+        ),
+        (
+            "pipeline.gates.run[0].nme",
+            Box::new(|c| set(c, "/pipeline/gates/run/0", "nme", json!("x"))),
+        ),
+        (
+            "pipeline.gates.report.converters.x.extra",
+            Box::new(|c| {
+                set(
+                    c,
+                    "/pipeline/gates/report",
                     "converters",
                     json!({"x": {"command": ["x"], "extension": "x", "extra": 1}}),
                 );
@@ -427,7 +471,7 @@ fn gates_summary_values() {
     let summary = |value: Option<Value>| {
         load_repo_config(&variant(|c| {
             if let Some(value) = value {
-                set(c, "/gates", "summary", value);
+                set(c, "/pipeline/gates", "summary", value);
             }
         }))
     };
@@ -444,10 +488,10 @@ fn gates_summary_values() {
     assert_eq!(empty.gates_summary(), GatesSummary::Off);
     for value in [json!("on"), json!(true), json!("Agent"), json!(1)] {
         let error = summary(Some(value.clone())).expect_err("rejected");
-        assert_eq!(error.path(), "gates.summary", "{value}: {error}");
+        assert_eq!(error.path(), "pipeline.gates.summary", "{value}: {error}");
     }
     let error = load_repo_config(SUMMARY_ON).expect_err("on is a string, not agent or off");
-    assert_eq!(error.path(), "gates.summary", "{error}");
+    assert_eq!(error.path(), "pipeline.gates.summary", "{error}");
 }
 
 /// `tracker.state` as `msw-state.py` `settings` checks it, from the block `master` adds.
@@ -603,7 +647,7 @@ fn tracker_verdict_values() {
 }
 
 /// A config with `summary: on`, which yq reads as the string "on" (YAML 1.2), not a bool.
-const SUMMARY_ON: &str = "components: {}\npipeline:\n  plan_approval:\n    mode: never\n    limits: {files: 1, lines: 1, new_files: 1}\n  landing:\n    mode: never\n    footprint: {lines_factor: 1}\ngates:\n  summary: on\n";
+const SUMMARY_ON: &str = "components: {}\npipeline:\n  plan:\n    approval:\n      mode: never\n      limits: {files: 1, lines: 1, new_files: 1}\n  landing:\n    mode: never\n    footprint: {lines_factor: 1}\n  gates:\n    summary: on\n";
 
 #[test]
 fn max_rounds_values() {
@@ -632,14 +676,14 @@ fn max_rounds_values() {
     assert_eq!(config.review_max_rounds(), recorded);
 }
 
-/// `pipeline.review.clear` as the readiness check's `review_config` accepts it: blocker, major,
+/// `pipeline.clear` as the readiness check's `review_config` accepts it: blocker, major,
 /// minor or nit, and major when absent.
 #[test]
 fn review_clear_values() {
     let clear = |value: Option<Value>| {
         load_repo_config(&variant(|c| match value {
-            Some(value) => set(c, "/pipeline/review", "clear", value),
-            None => remove(c, "/pipeline/review", "clear"),
+            Some(value) => set(c, "/pipeline", "clear", value),
+            None => remove(c, "/pipeline", "clear"),
         }))
     };
     for (name, expected) in [
@@ -655,9 +699,10 @@ fn review_clear_values() {
     assert_eq!(absent.review_clear(), ReviewClear::Major);
     let null = clear(Some(Value::Null)).expect("null loads as absent");
     assert_eq!(null.review_clear(), ReviewClear::Major);
+    // `clear` is a shared key: it does not depend on the review block.
     let no_review = load_repo_config(&variant(|c| remove(c, "/pipeline", "review")))
         .expect("no pipeline.review loads");
-    assert_eq!(no_review.review_clear(), ReviewClear::Major);
+    assert_eq!(no_review.review_clear(), ReviewClear::Nit);
     for value in [
         json!("trivial"),
         json!("Nit"),
@@ -666,7 +711,7 @@ fn review_clear_values() {
         json!(true),
     ] {
         let error = clear(Some(value.clone())).expect_err("rejected");
-        assert_eq!(error.path(), "pipeline.review.clear", "{value}: {error}");
+        assert_eq!(error.path(), "pipeline.clear", "{value}: {error}");
     }
 }
 
@@ -674,26 +719,26 @@ fn review_clear_values() {
 fn dependencies_and_report_rejected() {
     let cases: Vec<(&str, Change)> = vec![
         (
-            "pipeline.dependencies.review",
-            Box::new(|c| set(c, "/pipeline/dependencies", "review", json!("sometimes"))),
+            "pipeline.review.dependencies",
+            Box::new(|c| set(c, "/pipeline/review", "dependencies", json!("sometimes"))),
         ),
         (
-            "gates.report.converters.ctrf",
+            "pipeline.gates.report.converters.ctrf",
             Box::new(|c| {
                 set(
                     c,
-                    "/gates/report",
+                    "/pipeline/gates/report",
                     "converters",
                     json!({"ctrf": {"command": ["x"], "extension": "json"}}),
                 );
             }),
         ),
         (
-            "gates.report.converters.sarif.extension",
+            "pipeline.gates.report.converters.sarif.extension",
             Box::new(|c| {
                 set(
                     c,
-                    "/gates/report",
+                    "/pipeline/gates/report",
                     "converters",
                     json!({"sarif": {"command": ["x"], "extension": "x.y"}}),
                 );
@@ -703,6 +748,203 @@ fn dependencies_and_report_rejected() {
     for (path, change) in cases {
         let error = load_repo_config(&variant(change)).expect_err(path);
         assert_eq!(error.path(), path, "{error}");
+    }
+}
+
+/// The top-level keys the stage settings left are unknown keys.
+#[test]
+fn old_top_level_keys_are_unknown() {
+    // A whole config in the old shape fails at its first old key, before `pipeline` is read.
+    let error = load_repo_config(&variant(old_shape)).expect_err("the old shape");
+    assert_eq!(error.to_string(), "agents: unknown key");
+    for key in ["agents", "gates", "design"] {
+        let error = load_repo_config(&variant(|c| set(c, "", key, json!({})))).expect_err(key);
+        assert_eq!(error.path(), key, "{error}");
+        assert_eq!(error.to_string(), format!("{key}: unknown key"));
+    }
+}
+
+/// Every `pipeline` key is a shared key or a stage; the old `pipeline` keys are neither.
+#[test]
+fn pipeline_keys_are_shared_or_stages() {
+    for key in ["bogus", "plan_approval", "dependencies"] {
+        let error =
+            load_repo_config(&variant(|c| set(c, "/pipeline", key, json!({})))).expect_err(key);
+        assert_eq!(error.path(), format!("pipeline.{key}"), "{error}");
+        assert_eq!(error.to_string(), format!("pipeline.{key}: unknown key"));
+    }
+}
+
+/// Without `pipeline.plan.approval`, however it is missing, the config is refused there.
+#[test]
+fn plan_approval_is_required() {
+    let cases: Vec<(&str, Change)> = vec![
+        ("no pipeline", Box::new(|c| remove(c, "", "pipeline"))),
+        (
+            "no plan block",
+            Box::new(|c| remove(c, "/pipeline", "plan")),
+        ),
+        (
+            "a null plan block",
+            Box::new(|c| set(c, "/pipeline", "plan", Value::Null)),
+        ),
+        (
+            "a plan block without approval",
+            Box::new(|c| set(c, "/pipeline", "plan", json!({}))),
+        ),
+    ];
+    for (name, change) in cases {
+        let error = load_repo_config(&variant(change)).expect_err(name);
+        assert_eq!(
+            error.to_string(),
+            "pipeline.plan.approval: is missing",
+            "{name}"
+        );
+    }
+}
+
+/// The block `pipeline.<stage>`, created empty when the config has none.
+fn block(config: &mut Value, stage: Stage) -> &mut serde_json::Map<String, Value> {
+    object(config, "/pipeline")
+        .entry(stage.name())
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .unwrap_or_else(|| panic!("pipeline.{} is not a mapping", stage.name()))
+}
+
+/// Each block allows `agent` and its stage's own keys, and refuses any other key at its path.
+#[test]
+fn stage_blocks_allow_agent_and_their_keys() {
+    for stage in Stage::ALL {
+        let name = stage.name();
+        let agent = variant(|c| {
+            block(c, stage).insert("agent".to_owned(), json!({"model": "haiku"}));
+        });
+        if let Err(error) = load_repo_config(&agent) {
+            panic!("pipeline.{name}.agent: rejected: {error}");
+        }
+        let extra = variant(|c| {
+            block(c, stage).insert("extra".to_owned(), json!(1));
+        });
+        let error = load_repo_config(&extra).expect_err(name);
+        assert_eq!(
+            error.to_string(),
+            format!("pipeline.{name}.extra: unknown key")
+        );
+    }
+    // The live config sets each block's own keys: design, plan, gates, review and landing.
+    let config = load_repo_config(&variant(|_| {})).expect("the real config loads");
+    assert_eq!(
+        config.value()["pipeline"]["design"]["store"],
+        json!("issue_artifacts")
+    );
+    assert_eq!(config.dependency_review(), DependencyReview::Agent);
+    for stage in [
+        Stage::Analyse,
+        Stage::Decompose,
+        Stage::Implement,
+        Stage::Address,
+    ] {
+        let name = stage.name();
+        let store = variant(|c| {
+            block(c, stage).insert("store".to_owned(), json!("issue_artifacts"));
+        });
+        let error = load_repo_config(&store).expect_err(name);
+        assert_eq!(
+            error.to_string(),
+            format!("pipeline.{name}.store: unknown key")
+        );
+    }
+}
+
+/// A null stage block is an empty block that is present.
+#[test]
+fn null_stage_block_is_empty() {
+    for stage in [Stage::Analyse, Stage::Design, Stage::Assess] {
+        let text = variant(|c| set(c, "/pipeline", stage.name(), Value::Null));
+        if let Err(error) = load_repo_config(&text) {
+            panic!("pipeline.{}: null: rejected: {error}", stage.name());
+        }
+    }
+    let null_gates = load_repo_config(&variant(|c| set(c, "/pipeline", "gates", Value::Null)))
+        .expect("a null gates block loads");
+    assert!(null_gates.gates().is_empty());
+    assert!(null_gates.formatters().is_empty());
+    assert!(null_gates.run_all().is_empty());
+    assert_eq!(null_gates.gates_summary(), GatesSummary::Off);
+    // A present review block needs max_rounds, null included.
+    let error = load_repo_config(&variant(|c| set(c, "/pipeline", "review", Value::Null)))
+        .expect_err("a null review block");
+    assert_eq!(error.to_string(), "pipeline.review.max_rounds: is missing");
+}
+
+/// A stage block that is neither a mapping nor null is refused at its path.
+#[test]
+fn non_mapping_stage_block_is_refused() {
+    for (name, value) in [
+        ("gates", json!(3)),
+        ("assess", json!([])),
+        ("plan", json!("x")),
+    ] {
+        let error = load_repo_config(&variant(|c| set(c, "/pipeline", name, value.clone())))
+            .expect_err(name);
+        assert_eq!(error.path(), format!("pipeline.{name}"), "{error}");
+    }
+}
+
+/// `pipeline.review.max_rounds` is required exactly when `pipeline.review` is present.
+#[test]
+fn review_block_needs_max_rounds() {
+    let absent = load_repo_config(&variant(|c| remove(c, "/pipeline", "review")))
+        .expect("no review block loads");
+    assert_eq!(absent.review_max_rounds(), None);
+    for block in [
+        json!({"dependencies": "agent"}),
+        json!({"agent": {"model": "haiku"}}),
+        json!({}),
+    ] {
+        let error = load_repo_config(&variant(|c| set(c, "/pipeline", "review", block.clone())))
+            .expect_err("a review block without max_rounds");
+        assert_eq!(
+            error.to_string(),
+            "pipeline.review.max_rounds: is missing",
+            "{block}"
+        );
+    }
+}
+
+/// `pipeline.non_production` as set, the built-in globs when absent, and refused when null or
+/// not a list of strings, as `plan-approval/floor.py` reads it.
+#[test]
+fn non_production_defaults_to_built_in_globs() {
+    let set_to =
+        |value: Value| load_repo_config(&variant(|c| set(c, "/pipeline", "non_production", value)));
+    let config = set_to(json!(["docs/**"])).expect("a list loads");
+    assert_eq!(config.non_production(), ["docs/**"]);
+    let live = load_repo_config(&variant(|_| {})).expect("the real config loads");
+    assert_eq!(
+        live.non_production().last().map(String::as_str),
+        Some(".claude/agents/msw-*.md")
+    );
+    let absent = load_repo_config(&variant(|c| remove(c, "/pipeline", "non_production")))
+        .expect("no non_production loads");
+    assert_eq!(
+        absent.non_production(),
+        [
+            "**/tests/**",
+            "**/*selftest*",
+            "**/test_*.py",
+            "**/*_test.*",
+            "**/*.test.*",
+            "**/*.spec.*",
+            "**/fixtures/**",
+            "**/Cargo.lock",
+            "**/pnpm-lock.yaml",
+        ]
+    );
+    for value in [Value::Null, json!("**/tests/**"), json!([1])] {
+        let error = set_to(value.clone()).expect_err("rejected");
+        assert_eq!(error.path(), "pipeline.non_production", "{value}: {error}");
     }
 }
 

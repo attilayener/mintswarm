@@ -47,20 +47,19 @@ terms:
 
   - term: "job"
     definition: >-
-      One unit of the pipeline model for one work item, such as a stage run, a gate run or a
-      landing step, run by the control plane or handed to a runner. A stage job's inputs are
-      under .mintswarm/job/inputs and its outputs under .mintswarm/job/outputs.
+      One unit of work on the control plane's job queue, run by an executor: a stage or a step
+      for a work item, or a plane task such as a replan. A stage job has its inputs under
+      .mintswarm/job/inputs and its outputs under .mintswarm/job/outputs.
     kind: "project"
-    see: ["stage", "work item"]
+    see: ["stage", "work item", "job DAG"]
 
   - term: "work item"
     aliases: ["item"]
     definition: >-
       One tracker issue the factory works on: a Design, a Plan or a Task (an implementation
-      issue). It breaks down into jobs as the pipeline model says. Ideas are never work items.
+      issue). It enters work only when admitted. Ideas are never work items.
     kind: "project"
-    see: ["job", "Idea"]
-    symbols: ["WorkItem", "WorkItemKind"]
+    see: ["job", "Idea", "admission"]
 
   - term: "Idea"
     definition: >-
@@ -367,3 +366,84 @@ terms:
     kind: "project"
     see: ["command"]
     refs: ["crates/rules/src/command.rs"]
+
+  - term: "admission"
+    aliases: ["admitted"]
+    definition: >-
+      The control plane's decision that a work item enters work: the item is trusted under
+      tracker.ingest, judged on its labels and its item provenance, and has an issue type mapped
+      under tracker.kinds; the planner is then told to plan its jobs.
+    kind: "project"
+    see: ["work item", "de-admission", "planner", "item provenance", "replan"]
+
+  - term: "de-admission"
+    definition: >-
+      The withdrawal of a work item's admission when the item has stopped meeting the admission
+      rule for longer than a grace period, such as when its trusted label was removed; the
+      planner drops its jobs that are not running and plans nothing new for it.
+    kind: "project"
+    see: ["admission", "planner", "replan"]
+
+  - term: "planner"
+    definition: >-
+      The control plane's part that plans an admitted work item's jobs from its pipeline, puts
+      them on the job queue, and replans them when the item or its jobs change.
+    kind: "project"
+    see: ["admission", "job", "job DAG", "replan"]
+
+  - term: "replan"
+    definition: >-
+      The planner's job for one tracker number: it reads the number's entry in the work-item DAG
+      and brings the item's jobs and edges in the job DAG in line with it. It is the only way a
+      change to a tracked item reaches the job DAG.
+    kind: "project"
+    see: ["planner", "work-item DAG", "job DAG"]
+
+  - term: "job DAG"
+    definition: >-
+      The jobs on the control plane's queue and the edges by which one job blocks another, which
+      executors run in dependency order whatever source the jobs came from.
+    kind: "project"
+    see: ["job", "planner", "work-item DAG"]
+
+  - term: "work-item DAG"
+    aliases: ["item DAG"]
+    definition: >-
+      The control plane's own record of the tracker's trusted issues, their admission and their
+      parent-and-child and blocked-by edges, with each edge's far end kept as a stub, stored in
+      Postgres and reconciled from webhooks and the sweep.
+    kind: "project"
+    see: ["work item", "job DAG", "sweep", "blocker", "sub-issue", "replan"]
+
+  - term: "item provenance"
+    definition: >-
+      Who filed a tracked issue and through which surface: its author, whether the author is a
+      bot, the surface, and its owner, the author of the nearest person-filed issue in its
+      parent chain.
+    kind: "project"
+    see: ["admission", "work item"]
+
+  - term: "sweep"
+    aliases: ["reconcile sweep"]
+    definition: >-
+      A reconciliation pass that re-reads the tracker's trusted issues updated since a stored
+      checkpoint, and the issues the work-item DAG holds as active, so that changes whose
+      deliveries were missed still apply.
+    kind: "project"
+    see: ["work-item DAG"]
+    refs: ["crates/core/src/state_sync/sweep.rs"]
+
+  - term: "blocker"
+    aliases: ["blocked-by edge"]
+    definition: >-
+      An issue that must be closed before another can proceed; the tracker records it as a
+      blocked-by dependency of the blocked issue, possibly across repositories.
+    kind: "domain"
+    see: ["sub-issue"]
+
+  - term: "sub-issue"
+    aliases: ["child issue"]
+    definition: >-
+      An issue filed under a parent issue in the tracker's parent-and-child hierarchy.
+    kind: "domain"
+    see: ["blocker"]

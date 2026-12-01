@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use futures_util::{StreamExt, stream};
 use mintswarm_domain::field::FieldError;
 use mintswarm_domain::ids::{IssueNumber, PrNumber};
 use mintswarm_domain::time::format_utc_seconds;
@@ -39,36 +40,58 @@ pub const CLOSED_WINDOW_SECS: u64 = 86_400;
 /// How many pages of closed pull requests are read.
 pub const CLOSED_PULL_PAGES: u32 = 3;
 
+/// How many per-item reads run at once.
+pub const CONCURRENCY: usize = 8;
+
 /// How far back the unlabelled listing for blockers looks, in seconds.
 pub const RECENT_SECS: u64 = 600;
 
-/// What a refresh reads again: everything, or the named issue and pull request numbers.
+/// What a refresh reads again: everything, the items that changed since they were read, or
+/// the named issue and pull request numbers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Scope {
-    /// Every item.
+    /// Every item: the periodic full re-read.
     All,
+    /// The items and pull requests whose listing `updated_at` differs from the one last read,
+    /// plus these numbers: the regular poll, and a delivery that names nothing to re-read.
+    Changed(BTreeSet<u64>),
     /// The items and pull requests with these numbers.
     Named(BTreeSet<u64>),
 }
 
 impl Scope {
-    /// One scope covering both: `All` absorbs everything, and named numbers are unioned.
+    /// The changed items alone.
+    pub fn changed() -> Self {
+        Self::Changed(BTreeSet::new())
+    }
+
+    /// One scope covering both: `All` absorbs everything, `Changed` absorbs `Named`, and the
+    /// numbers are unioned.
     #[must_use]
     pub fn merge(self, other: Self) -> Self {
         match (self, other) {
+            (Self::All, _) | (_, Self::All) => Self::All,
             (Self::Named(mut a), Self::Named(b)) => {
                 a.extend(b);
                 Self::Named(a)
             }
-            _ => Self::All,
+            (Self::Changed(mut a) | Self::Named(mut a), Self::Changed(b) | Self::Named(b)) => {
+                a.extend(b);
+                Self::Changed(a)
+            }
         }
+    }
+
+    /// Whether the scope reads again the items whose `updated_at` changed.
+    pub fn reads_changed(&self) -> bool {
+        !matches!(self, Self::Named(_))
     }
 
     /// Whether the scope covers `number`.
     pub fn covers(&self, number: u64) -> bool {
         match self {
             Self::All => true,
-            Self::Named(numbers) => numbers.contains(&number),
+            Self::Changed(numbers) | Self::Named(numbers) => numbers.contains(&number),
         }
     }
 }
@@ -254,8 +277,14 @@ impl Reader {
         now: u64,
     ) -> Result<Reads, RefreshError> {
         let pass = self.fields.pass(token);
+        let pass = &pass;
         let mut reads = Reads::default();
-        for (&number, &blocked_by) in &plan.issues {
+        let wanted = plan
+            .issues
+            .iter()
+            .map(|(&n, &b)| (n, b))
+            .collect::<Vec<_>>();
+        let issues = stream::iter(wanted.into_iter().map(|(number, blocked_by)| async move {
             let issue = IssueNumber(number);
             let state = pass.read_named(issue.clone(), STATE_FIELD).await?;
             let short_title = pass.read_named(issue.clone(), SHORT_TITLE_FIELD).await?;
@@ -271,7 +300,7 @@ impl Reader {
             } else {
                 Vec::new()
             };
-            reads.issues.insert(
+            Ok::<_, RefreshError>((
                 number,
                 ItemRead {
                     state,
@@ -279,9 +308,17 @@ impl Reader {
                     parent,
                     blockers,
                 },
-            );
+            ))
+        }))
+        .buffer_unordered(CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+        for read in issues {
+            let (number, read) = read?;
+            reads.issues.insert(number, read);
         }
-        for &number in &plan.reviews {
+        let pulls = plan.reviews.iter().copied().collect::<Vec<_>>();
+        let reviews = stream::iter(pulls.into_iter().map(|number| async move {
             let outcomes = self
                 .reads
                 .read_reviews(token, PrNumber(number))
@@ -289,7 +326,14 @@ impl Reader {
                 .into_iter()
                 .filter(|review| review.state != "PENDING")
                 .map(|review| review.state.to_ascii_lowercase())
-                .collect();
+                .collect::<Vec<_>>();
+            Ok::<_, RefreshError>((number, outcomes))
+        }))
+        .buffer_unordered(CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+        for review in reviews {
+            let (number, outcomes) = review?;
             reads.reviews.insert(number, outcomes);
         }
         if plan.recent {
@@ -431,6 +475,15 @@ mod tests {
         assert_eq!(named(&[1]).merge(Scope::All), Scope::All);
         assert_eq!(Scope::All.merge(named(&[1])), Scope::All);
         assert!(Scope::All.covers(5));
+        assert_eq!(
+            named(&[1]).merge(Scope::Changed([2].into())),
+            Scope::Changed([1, 2].into())
+        );
+        assert_eq!(Scope::changed().merge(Scope::All), Scope::All);
+        assert!(Scope::Changed([4].into()).covers(4));
+        assert!(!Scope::changed().covers(4));
+        assert!(Scope::changed().reads_changed() && Scope::All.reads_changed());
+        assert!(!named(&[1]).reads_changed());
         assert!(!named(&[1]).covers(5));
     }
 }

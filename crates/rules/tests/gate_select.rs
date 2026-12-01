@@ -29,6 +29,7 @@ fn gate(name: &str, paths: Option<&[&str]>) -> RunGate {
         timeout: 1800,
         paths: paths.map(|globs| globs.iter().map(|glob| (*glob).to_owned()).collect()),
         crates: None,
+        cache: true,
     }
 }
 
@@ -125,6 +126,7 @@ fn fallback_runs_every_gate_over_the_workspace() {
                 reason: FALLBACK.to_owned(),
                 key: None,
                 cached: false,
+                pass: None,
             }],
             "{}",
             gate.name

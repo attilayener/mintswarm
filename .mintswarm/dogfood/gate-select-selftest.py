@@ -17,16 +17,17 @@ their behaviour from files in the case's control directory: `<stub>.block` and `
 list the calls that wait for a `<stub>.release.<n>` file or start a long-lived grandchild,
 `<stub>.exit` holds an exit code. Each call writes `<stub>.pid.<n>` and `<stub>.parent.<n>`, the pid
 of the helper's wrapper that started it, then `<stub>.prior.<n>`, whether `<stub>.release.<n-1>`
-existed when it started, then `<stub>.started.<n>`, which the cases wait on as handshakes, never on
-sleeps. Stub `cargo` writes $CARGO_TARGET_DIR/debug/mintswarm-runner, a stub tool that prints the
-commit it was built from, the content of `file.txt` at that commit, its working directory and its
-arguments on stdout, one fixed line on stderr, and exits with the code in `tool.exit` (0 when
-absent); each call appends its arguments to `tool.count`. When the run's environment sets
-GATE_SELECT_STUB_TOOL_BLOCK=1, the stub tool writes `tool.started` and waits for `tool.release`.
-When it sets GATE_SELECT_STUB_TOOL_NEST to a helper's path, the stub tool, after its own lines,
-runs `bash <helper> --protocol 2` with its own `--base` and `--head`, with
-MSW_RUNNER_AT_BASE_BACKSTOP=5 and without GATE_SELECT_STUB_TOOL_NEST, so the nested call does not
-nest again, and prints `nested_exit=<code>` and `nested=<its stdout as JSON>`.
+existed when it started, `<stub>.token.<n>`, `set` or `unset` as MSW_TOKEN is in its environment,
+then `<stub>.started.<n>`, which the cases wait on as handshakes, never on sleeps. Stub `cargo`
+writes $CARGO_TARGET_DIR/debug/mintswarm-runner, a stub tool that prints the commit it was built
+from, the content of `file.txt` at that commit, its working directory and its arguments on stdout,
+one fixed line on stderr, and exits with the code in `tool.exit` (0 when absent); each call appends
+its arguments to `tool.count` and writes `tool.token`, `set` or `unset` as MSW_TOKEN is in its
+environment. When the run's environment sets GATE_SELECT_STUB_TOOL_BLOCK=1, the stub tool writes
+`tool.started` and waits for `tool.release`. When it sets GATE_SELECT_STUB_TOOL_NEST to a helper's
+path, the stub tool, after its own lines, runs `bash <helper> --protocol 2` with its own `--base`
+and `--head`, with MSW_RUNNER_AT_BASE_BACKSTOP=5 and without GATE_SELECT_STUB_TOOL_NEST, so the
+nested call does not nest again, and prints `nested_exit=<code>` and `nested=<its stdout as JSON>`.
 
 The prune-in-gap cases also put a `python3` shim first on PATH, written once per run under
 <run>/shim. It passes every call to the real interpreter, but before a call that takes a merge
@@ -38,20 +39,20 @@ removes the merge base as pruning does, and appends a line to `prune.count`, for
 
 The cases cover gate-select.sh's protocols and refusals, and protocol 2: its tool arguments end in
 `--checkout <merge-base>/src`, which is at the merge base and clean, and protocol 1 never passes
-`--checkout`; `--cache DIR` and `--no-cache` reach the tool unchanged and in order, and `--base`
-is still read after `--no-cache`; a `src` with an untracked file, a modified tracked file or no
-worktree at all is added again under an installed binary without a second build, and a `src`
-that stays unclean ends in a failure that names it; and a protocol-2 helper nested in an outer
+`--checkout`; `--cache DIR` and `--no-cache` reach the tool unchanged and in order, and `--base` is
+still read after `--no-cache`; a `src` with an untracked file, a modified tracked file or no
+worktree at all is added again under an installed binary without a second build, and a `src` that
+stays unclean ends in a failure that names it; and a protocol-2 helper nested in an outer
 `runner-at-base.sh --checkout gate-launch` run, as `tool gate-launch` runs it under run-gates.py,
 finishes without waiting when the outer run found `src` with an untracked file. They cover the
-helper's pass-through of any tool,
-default base of origin/<work branch>, refusals, shared and exclusive locks, bounded steps, crash
-leftovers and pruning. After each case the scratch repository shows nothing outside build/ in
-`git status --porcelain --untracked-files=all`; every process a case started is reaped or killed
-by process group. Prints one line per case; exits 0 only when every case passes, the whole run
-takes under 120 s and this repository's `git status --porcelain --untracked-files=all` is the
-same afterwards, 1 otherwise. The run directory is removed when every case passes. Needs git,
-bash, ps and python3 on PATH.
+helper's pass-through of any tool, default base of origin/<work branch>, refusals, shared and
+exclusive locks, bounded steps, crash leftovers and pruning, and that MSW_TOKEN reaches the tool
+alone, never stub cargo or rustup. After each case the scratch repository shows nothing outside
+build/ in `git status --porcelain --untracked-files=all`; every process a case started is reaped or
+killed by process group. Prints one line per case; exits 0 only when every case passes, the whole
+run takes under 120 s and this repository's `git status --porcelain --untracked-files=all` is the
+same afterwards, 1 otherwise. The run directory is removed when every case passes. Needs git, bash,
+ps and python3 on PATH.
 """
 
 import fcntl
@@ -110,6 +111,7 @@ with open(path(name + ".count"), "a+") as count:
     count.write(" ".join(sys.argv[1:]) + "\\n")
 write(name + ".pid." + str(call), str(os.getpid()))
 write(name + ".parent." + str(call), str(os.getppid()))
+write(name + ".token." + str(call), "set" if "MSW_TOKEN" in os.environ else "unset")
 if str(call) in setting("grandchild", []):
     child = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(600)"],
@@ -151,6 +153,8 @@ with open(os.path.join(ctl, "tool.count"), "a") as count:
     count.write(" ".join(sys.argv[1:]) + "\\n")
 with open(os.path.join(ctl, "tool.env"), "w") as seen:
     json.dump({{k: os.environ.get(k) for k in ("GIT_DIR", "GIT_INDEX_FILE", "GIT_PREFIX")}}, seen)
+with open(os.path.join(ctl, "tool.token"), "w") as token:
+    token.write("set" if "MSW_TOKEN" in os.environ else "unset")
 if os.environ.get("GATE_SELECT_STUB_TOOL_BLOCK") == "1":
     open(os.path.join(ctl, "tool.started"), "w").close()
     deadline = time.monotonic() + 300
@@ -297,7 +301,7 @@ class Case:
         env = {
             k: v
             for k, v in os.environ.items()
-            if not k.startswith(("GIT_", "MSW_GATE_SELECT_", "MSW_RUNNER_AT_BASE_", "CARGO_"))
+            if not k.startswith(("GIT_", "MSW_GATE_SELECT_", "MSW_RUNNER_AT_BASE_", "CARGO_", "MSW_TOKEN"))
         }
         env.update(
             PATH=f"{self.stubs}{os.pathsep}{os.environ.get('PATH', '')}",
@@ -1028,6 +1032,22 @@ def case_git_local_env(f: Case) -> None:
     f.git("worktree", "remove", "--force", str(linked))
 
 
+def case_token_reaches_only_the_tool(f: Case) -> None:
+    args = ("--base", f.c[3], "--head", f.c[3])
+    code, _, err = f.runner(*args, "push", extra_env={"MSW_TOKEN": "ghs_selftest"}).finish()
+    expect(code == 0, f"the helper exited {code}: {err!r}")
+    expect((f.calls("cargo"), f.calls("rustup")) == (1, 1), "the helper did not build once")
+    for stub in ("cargo", "rustup"):
+        seen = (f.ctl / f"{stub}.token.1").read_text()
+        expect(seen == "unset", f"{stub} saw MSW_TOKEN: {seen}")
+    seen = (f.ctl / "tool.token").read_text()
+    expect(seen == "set", f"the tool did not get MSW_TOKEN: {seen}")
+    code, _, err = f.runner(*args, "push").finish()
+    expect(code == 0, f"the helper exited {code} without a token: {err!r}")
+    seen = (f.ctl / "tool.token").read_text()
+    expect(seen == "unset", f"the tool got MSW_TOKEN when the caller set none: {seen}")
+
+
 CASES = [
     ("protocol", case_protocol),
     ("unknown-protocol", case_unknown_protocol),
@@ -1067,6 +1087,7 @@ CASES = [
     ("prune-in-gap", case_prune_in_gap),
     ("prune-in-gap-bounded", case_prune_in_gap_bounded),
     ("git-local-env", case_git_local_env),
+    ("token-reaches-only-the-tool", case_token_reaches_only_the_tool),
 ]
 
 

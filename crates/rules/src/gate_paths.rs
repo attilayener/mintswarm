@@ -12,7 +12,10 @@
 //!   the site `command`; a word under `build/` is a build output and is not, and neither is the
 //!   root, a word such as `.` that names the repository itself: only `**` could cover it, and a
 //!   gate whose `paths` hold `**` is selected by every change, so a gate that reads the whole
-//!   tree is left undeclared instead;
+//!   tree is left undeclared instead; the word after `cargo` and its global flags (`+toolchain`,
+//!   `--locked`, and `-C` and `--config` with their values) is cargo's subcommand and is never a
+//!   load, and neither are the values of `--color` and `-Z`, while the values of `-C` and
+//!   `--config` still are;
 //! - a loaded Python script (`.py`, or a `#!` line naming `python`) is read for anchored `Path`
 //!   chains that end in a literal join, `spec_from_file_location` and subprocess argv entries;
 //! - a loaded shell script (`.sh`, or a `#!` line naming `sh` or `bash`) is read for `source`,
@@ -488,6 +491,44 @@ fn assigned(word: &str) -> &str {
     }
 }
 
+/// The indices of `words` that are cargo's subcommand or the value of its `--color` or `-Z`
+/// flag; the values of `-C` and `--config` are stepped over but stay loads.
+fn cargo_words(words: &[String]) -> HashSet<usize> {
+    let mut marked = HashSet::new();
+    for (i, word) in words.iter().enumerate() {
+        if word != "cargo" {
+            continue;
+        }
+        let mut j = i + 1;
+        while let Some(flag) = words.get(j).filter(|w| w.starts_with(['+', '-'])) {
+            if matches!(flag.as_str(), "--color" | "-Z") {
+                marked.insert(j + 1);
+                j += 2;
+            } else if matches!(flag.as_str(), "--config" | "-C") {
+                j += 2;
+            } else {
+                j += 1;
+            }
+        }
+        if let Some(sub) = words.get(j)
+            && !matches!(sub.as_str(), "&&" | "||" | ";" | "|")
+        {
+            marked.insert(j);
+        }
+    }
+    marked
+}
+
+/// The index of the word of `words` that each output of [`command_words`] comes from.
+fn origins(words: &[String]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for k in 0..words.len() {
+        let extra = command_words(&words[..=k]).len() - command_words(&words[..k]).len();
+        out.extend(std::iter::repeat_n(k, extra));
+    }
+    out
+}
+
 /// Every path `gate`'s command loads, transitively, with its first site.
 fn walk(
     gate: &RunGate,
@@ -503,7 +544,11 @@ fn walk(
     let mut loads = BTreeMap::new();
     let mut queue: Vec<String> = Vec::new();
 
-    for word in command_words(&words) {
+    let skipped = cargo_words(&words);
+    for (word, origin) in command_words(&words).into_iter().zip(origins(&words)) {
+        if skipped.contains(&origin) {
+            continue;
+        }
         let Some(path) = resolve("", &word).filter(|path| !path.is_empty()) else {
             continue;
         };

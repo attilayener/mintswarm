@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use mintswarm_config::{DEFAULT_WALL_CLOCK, Stage, load_runner_config};
+use mintswarm_config::{DEFAULT_WALL_CLOCK, RunnerConfig, Stage, load_runner_config};
 use mintswarm_domain::retry::RetryPolicy;
 
 #[test]
@@ -141,4 +141,33 @@ fn rejects_the_removed_directory_key() {
     let text = format!("{key}: /var/lib/mintswarm\n");
     let error = load_runner_config(&text).expect_err("a removed key");
     assert_eq!(error.path(), key, "{error}");
+}
+
+#[test]
+fn gate_settings_accepted_and_rejected() {
+    let config = load_runner_config("{}").expect("loads");
+    assert_eq!(config.gate_slots(), None);
+    assert_eq!(config.gate_wait(), None);
+    for n in [1u32, 8, 1800] {
+        let config = load_runner_config(&format!("gate_slots: {n}\ngate_wait: {n}\n"))
+            .expect("a positive integer");
+        assert_eq!(config.gate_slots().map(|slots| slots.get()), Some(n));
+        assert_eq!(config.gate_wait(), Some(Duration::from_secs(u64::from(n))));
+    }
+    for key in ["gate_slots", "gate_wait"] {
+        for value in ["0", "-1", "true", "'4'", "2.5", "abc"] {
+            let text = format!("{key}: {value}\n");
+            let error = load_runner_config(&text).expect_err("not a positive integer");
+            assert_eq!(error.path(), key, "{value}: {error}");
+        }
+        let text = format!("{key}: {}\n", u64::MAX);
+        let error = load_runner_config(&text).expect_err("too large");
+        assert_eq!(error.path(), key, "{error}");
+    }
+    let week = RunnerConfig::MAX_GATE_WAIT.as_secs();
+    assert_eq!(week, 604_800);
+    let config = load_runner_config(&format!("gate_wait: {week}\n")).expect("the longest wait");
+    assert_eq!(config.gate_wait(), Some(RunnerConfig::MAX_GATE_WAIT));
+    let error = load_runner_config(&format!("gate_wait: {}\n", week + 1)).expect_err("too long");
+    assert_eq!(error.path(), "gate_wait", "{error}");
 }

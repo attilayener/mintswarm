@@ -25,6 +25,7 @@ fn gate(name: &str, paths: Option<&[&str]>) -> RunGate {
         command: format!("run {name}"),
         timeout: 1800,
         paths: paths.map(|globs| globs.iter().map(|glob| (*glob).to_owned()).collect()),
+        crates: None,
     }
 }
 
@@ -120,7 +121,7 @@ fn affected_names_path_and_glob() {
             (
                 "alpha",
                 false,
-                "not affected: no changed path matches its paths"
+                "not affected: no changed path or crate selects it"
             ),
             ("beta", true, "affected: docs/guide.md matches docs/*.md"),
         ]
@@ -156,10 +157,11 @@ fn not_affected() {
         selection.gates[1],
         Gate {
             name: "alpha".to_owned(),
-            command: "run alpha".to_owned(),
+            command: Some("run alpha".to_owned()),
             timeout: 1800,
             run: false,
-            reason: "not affected: no changed path matches its paths".to_owned(),
+            reason: "not affected: no changed path or crate selects it".to_owned(),
+            units: vec![],
         }
     );
     assert!(!selection.gates[2].run);
@@ -285,7 +287,10 @@ fn load_reports_the_tree() {
         message(b"gates: [unclosed"),
         "config: .mintswarm/config.yaml at the tree is not valid YAML"
     );
-    assert!(message(format!("{PIPELINE}bogus: 1\n").as_bytes()).starts_with("config: "));
+    assert!(
+        message(format!("{PIPELINE}bogus: 1\n").as_bytes())
+            .starts_with("config: .mintswarm/config.yaml at the tree: ")
+    );
 }
 
 // --- the coarse gate paths of the repository's config -------------------------------------------

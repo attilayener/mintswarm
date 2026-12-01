@@ -355,7 +355,7 @@ fn load_reports_the_tree() {
 const COARSE: &str = include_str!("fixtures/gate_select/coarse-gates.yaml");
 
 /// The gates whose command builds Rust.
-const RUST_GATES: [&str; 12] = [
+const RUST_GATES: [&str; 13] = [
     "rust-format",
     "rust-lint",
     "rust-test",
@@ -368,6 +368,7 @@ const RUST_GATES: [&str; 12] = [
     "gate-match-selftest",
     "glossary-check",
     "config-check",
+    "otlp-boundary",
 ];
 
 /// The TypeScript gates.

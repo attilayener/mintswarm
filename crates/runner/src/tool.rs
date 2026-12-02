@@ -39,7 +39,9 @@
 //!
 //! [`dependencies`] holds the dependency tools: [`dependencies::new_packages`] is the port of
 //! `dependencies/new-packages.py`, which lists the packages a change adds or upgrades, and
-//! [`dependencies::archive`] is the bounded in-memory reader for crate and npm tarballs.
+//! [`dependencies::archive`] is the bounded in-memory reader for crate and npm tarballs. Beside
+//! them sit the dependency transport, their only HTTP client, and the advisory source over it,
+//! with OSV as its first implementation.
 //!
 //! [`artefact`] and [`pr`] are the tracker writes, with no Python counterpart, over
 //! `mintswarm_github`: publishing a stage artefact on an issue, and opening a job's draft PR.

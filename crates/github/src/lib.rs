@@ -88,7 +88,7 @@ pub use catalogue::GitHubFieldCatalogue;
 pub use comments::{CommentClient, CommentError, PROBE_MARGIN};
 pub use config::{AppConfig, ConfigError, KeyStore};
 pub use fields::{FieldClient, FieldPass};
-pub use identity::{BEE_CONFIG_VAR, BotIdentity, BotIdentityError};
+pub use identity::{BEE_CONFIG_VAR, BotIdentity, BotIdentityError, valid_slug};
 pub use jwt::{JWT_BACKDATE_SECS, JWT_LIFETIME_SECS, JwtError, app_jwt};
 pub use key_store::{DEFAULT_TIMEOUT, KeyStoreEnv, KeyStoreError, Tools, read_key};
 pub use limit::{CONTENT_PER_HOUR, CONTENT_PER_MINUTE, ContentLimiter};
@@ -101,7 +101,7 @@ pub use reads::{
     GitHubReads, IssueList, IssueQuery, IssueState, IssueSummary, MAX_PAGES, NOTE_MARKER, PER_PAGE,
     ReadError, STEER_MARKER, comment_mark,
 };
-pub use repo::{GitHubRepoReads, is_commit_id};
+pub use repo::{GitHubRepoReads, is_commit_id, is_readable_path};
 pub use rest::ClientError;
 pub use retry::SECONDARY_LIMIT_WAIT;
 pub use secret::{SecretBytes, Token};

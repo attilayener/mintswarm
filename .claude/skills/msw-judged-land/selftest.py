@@ -24,6 +24,7 @@ Prints one `ok` or `FAIL` line per check, and exits 1 when any check fails.
 """
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -289,42 +290,57 @@ def test_plan(tmp: Path):
 def test_approval(tmp: Path):
     sha, pkg = "d" * 64, "https://example.invalid/pkg"
 
-    def watch(name, lines, refusal=None, exit_="0", hand_set=False, digest=sha):
-        argv = ["approval", "--issue", "7"] + (["--hand-set"] if hand_set else ["--comment", "42"])
+    def watch(name, lines, refusal=None, exit_="0", digest=sha):
+        argv = ["approval", "--issue", "7", "--hand-set"]
         argv += ["--sha", digest, "--watch", write(tmp, "watch.txt", "\n".join(lines) + "\n"), "--watch-exit", exit_]
         expect(f"approval {name}", argv, refusal)
 
-    watch("approve line passes", [f"approve #7 comment 42 by owner package {pkg} sha256 {sha}"])
-    watch("hand-set line passes", [f"hand-set #7 by owner package {pkg} sha256 {sha}"], hand_set=True)
+    watch("hand-set line passes", [f"hand-set #7 by owner package {pkg} sha256 {sha}"])
     watch("no line refuses", [], "no-approval-line")
-    watch("a refuse line refuses", ["refuse #7 comment 42 by owner: stale package"], "no-approval-line")
-    watch("another issue refuses", [f"approve #8 comment 42 by owner package {pkg} sha256 {sha}"], "no-approval-line")
-    watch(
-        "another digest refuses", [f"approve #7 comment 42 by owner package {pkg} sha256 {'e' * 64}"], "digest-mismatch"
-    )
+    watch("an approve line is not a hand-set line", [f"approve #7 comment 42 by owner package {pkg} sha256 {sha}"],
+          "no-approval-line")  # fmt: skip
+    watch("another issue refuses", [f"hand-set #8 by owner package {pkg} sha256 {sha}"], "no-approval-line")
+    watch("another digest refuses", [f"hand-set #7 by owner package {pkg} sha256 {'e' * 64}"], "digest-mismatch")
     watch("a failed watcher refuses", [], "watcher-failed", exit_="1")
     code, out, _ = run(
-        ["approval", "--issue", "7", "--comment", "42", "--sha", sha, "--watch",
-         write(tmp, "w.txt", f"approve #7 comment 42 by owner package {pkg} sha256 {sha}\n"), "--watch-exit", "0"]
+        ["approval", "--issue", "7", "--hand-set", "--sha", sha, "--watch",
+         write(tmp, "w.txt", f"hand-set #7 by owner package {pkg} sha256 {sha}\n"), "--watch-exit", "0"]
     )  # fmt: skip
     check("approval prints the login and the package", code == 0 and out == f"owner\n{pkg}\n", repr(out))
-
-    package = {"created_at": "2026-12-01T10:00:00Z", "html_url": pkg, "body": f"x\nDecomposition sha256: {sha}\n"}
+    expect("approval the watcher --comment form is gone",
+           ["approval", "--issue", "7", "--comment", "42", "--sha", sha, "--watch", write(tmp, "w.txt", ""),
+            "--watch-exit", "0"], "usage")  # fmt: skip
 
     def comment(
-        name, refusal=None, login="Owner", kind="User", created="2026-12-02T10:00:00Z", edited=None, body="approve"
-    ):
+        name, refusal=None, login="Owner", kind="User", created="2026-12-02T10:00:00Z", edited=None, body="approve",
+        of="decomposition",
+    ):  # fmt: skip
         data = {
             "user": {"login": login, "type": kind},
             "created_at": created,
             "updated_at": edited or created,
             "body": body,
         }
-        argv = ["approval", "--kind", "decomposition", "--comment-json", write(tmp, "c.json", data)]
+        package = {"created_at": "2026-12-01T10:00:00Z", "html_url": pkg}
+        package["body"] = f"x\n{of.capitalize()} sha256: {sha}\n"
+        argv = ["approval", "--kind", of, "--comment-json", write(tmp, "c.json", data)]
         argv += ["--package-json", write(tmp, "p.json", package), "--owner", "owner", "--permission", "admin"]
-        expect(f"approval --kind {name}", argv, refusal)
+        code, out, refused = run(argv)
+        if refusal is None:
+            check(f"approval --kind {of} {name}", code == 0 and out == f"{login}\n{pkg}\n{sha}\n", f"{code} {refused}")
+        else:
+            check(f"approval --kind {of} {name}", code == 1 and refused == refusal, f"exit {code}, refused {refused}")
 
     comment("approve by the owner passes")
+    comment("/approve-plan refuses", "not-approve", body="/approve-plan")
+    comment("approve by the owner passes", of="plan")
+    comment("Approve in any case passes", body="Approve\nlooks good", of="plan")
+    comment("/approve-plan passes", body="/approve-plan", of="plan")
+    comment("another first line refuses", "not-approve", body="changes\napprove", of="plan")
+    comment("an edited comment refuses", "comment-edited", edited="2026-12-02T11:00:00Z", of="plan")
+    comment("a comment before the package refuses", "comment-before-package", created="2026-11-30T10:00:00Z", of="plan")
+    comment("another author refuses", "approver-not-owner", login="someone", of="plan")
+    comment("/approve-plan refuses for a design", "not-approve", body="/approve-plan", of="design")
     comment("another author refuses", "approver-not-owner", login="someone")
     comment("a bot refuses", "approver-bot", login="owner[bot]", kind="Bot")
     comment("an edited comment refuses", "comment-edited", edited="2026-12-02T11:00:00Z")
@@ -332,6 +348,7 @@ def test_approval(tmp: Path):
     comment("another first line refuses", "not-approve", body="changes\napprove")
     data = {"user": {"login": "owner", "type": "User"}, "created_at": "2026-12-02T10:00:00Z", "body": "approve"}
     data["updated_at"] = data["created_at"]
+    package = {"created_at": "2026-12-01T10:00:00Z", "html_url": pkg, "body": f"x\nDecomposition sha256: {sha}\n"}
     argv = ["approval", "--kind", "decomposition", "--comment-json", write(tmp, "c.json", data)]
     argv += ["--package-json", write(tmp, "p.json", package), "--owner", "owner", "--permission", "read"]
     expect("approval --kind read permission refuses", argv, "approver-no-write")
@@ -601,6 +618,136 @@ def test_own_helpers(tmp: Path):
     decoy_run("finish.sh refuses no-job-dir", finish, "no-job-dir")
 
 
+def test_split_read(tmp: Path):
+    common = SKILLS / "msw-new-job" / "common.sh"
+    envelope = {"confidence": 88, "band": "likely-safe", "reason": "small"}
+    assessment = write(tmp, "assessment.md", f"# Assessment\n\n```json\n{json.dumps(envelope)}\n```\n")
+    done = bash(
+        f'set -euo pipefail; source "{common}"; package="$(msw_helper package.py)"; '
+        f'IFS="|" read -r confidence _ why < <(python3 -I "$package" band "{assessment}"); '
+        'printf "%s\\n%s\\n" "$confidence" "$why"',
+        tmp,
+    )
+    ok = done.returncode == 0 and refused(done) is None and done.stdout == "Likely safe · 88\nsmall\n"
+    check("plan-package's split read finds package.py", ok, f"exit {done.returncode}, {done.stderr.strip()[:200]}")
+    # Why the path is resolved first: msw_helper run with IFS='|' cannot find package.py. Bash 3.2 passes
+    # the IFS of `IFS='|' read … < <(…)` into the process substitution, bash 5 does not, so the case
+    # sets IFS on the call itself, which every bash honours.
+    done = bash(f'set -euo pipefail; source "{common}"; IFS="|" msw_helper package.py', tmp)
+    check(
+        "msw_helper under IFS='|' refuses unknown-helper", refused(done) == "unknown-helper", done.stderr.strip()[:200]
+    )
+
+
+# Stubs appended to a copied common.sh: no network, every outside effect logged to $MSW_STUB/log.
+STUBS = r"""
+msw_setup() { MSW_WORK_BRANCH=feat/1-x MSW_REPO=example/repo; export MSW_WORK_BRANCH MSW_REPO; }
+msw_fetch() { :; }
+msw_stub_log() { printf '%s\n' "$*" >>"$MSW_STUB/log"; }
+msw_publish() { msw_stub_log "publish $1 $2"; }
+msw_short_title() { msw_stub_log "short-title $1 [$2]"; }
+msw_pipeline_state() { msw_stub_log "pipeline-state $1 $2"; }
+msw_state() { msw_stub_log "state $1 $2"; }
+msw_keeper_comment() { msw_stub_log "record"; cat "$2" >>"$MSW_STUB/log"; echo https://example.invalid/record; }
+msw_gh() {
+    case "$*" in
+    *--slurp*) cat "$MSW_STUB/comments.json" ;;
+    *collaborators*) echo admin ;;
+    *issues/comments/*) cat "$MSW_STUB/comment.json" ;;
+    *) msw_fail "unstubbed msw_gh $*" ;;
+    esac
+}
+"""
+FAKE_GITHUB = {
+    "assign-approvers.py": "import sys\n\n\ndef bee_login():\n    return 'bee'\n\n\n"
+    "if __name__ == '__main__':\n    print('owner' if sys.argv[1] == 'assign' else 'released')\n",
+    "watch-plan-approvals.py": "import sys\n\n\ndef keeper_login():\n    return 'keeper'\n\n\n"
+    "if __name__ == '__main__':\n    sys.exit('WATCHER-RAN')\n",
+    "ancestor-decisions.py": "BEE_CUTOVER = '2026-01-01T00:00:00Z'\n",
+    # `msw-state.py short-title read ANALYSIS` in its documented form: the section's one line
+    # `short title: NAME` and exit 0, or exit 1 when the analysis has none.
+    "msw-state.py": "import sys\n\n"
+    "text = open(sys.argv[3]).read()\n"
+    "lines = [line for line in text.partition('## Short title\\n')[2].splitlines() if line.strip()]\n"
+    "if not lines:\n    sys.exit('msw-state.py: no short title')\n"
+    "print(lines[0])\n",
+}
+
+
+def stubbed(tmp: Path) -> tuple:
+    """A copy of the skills with stubbed outside effects, a job for #1 x, and the stub directory."""
+    repo = repository(tmp / "stubbed")
+    with (repo / ".claude" / "skills" / "msw-new-job" / "common.sh").open("a") as f:
+        f.write(STUBS)
+    github = repo / ".mintswarm" / "dogfood" / "github"
+    github.mkdir(parents=True)
+    for name, text in FAKE_GITHUB.items():
+        (github / name).write_text(text)
+    job = repo / ".mintswarm" / "worktrees" / "mintswarm-1-x" / ".mintswarm" / "job"
+    (job / "inputs").mkdir(parents=True)
+    (job / "outputs").mkdir()
+    write(job / "inputs", "vcs.json", {"base": BASE})
+    stub = tmp / "stub"
+    stub.mkdir()
+    return repo, job, stub
+
+
+def stub_run(script: str, stub: Path, tmp: Path) -> tuple:
+    log = stub / "log"
+    log.write_text("")
+    done = subprocess.run(["bash", "-c", script], cwd=tmp, capture_output=True, text=True,
+                          env=dict(HERMETIC, MSW_STUB=str(stub)))  # fmt: skip
+    return done, log.read_text()
+
+
+def analysis(short: str) -> str:
+    text = "# Analysis: x\n\n## Size\n\nsize: S\n"
+    return text + (f"\n## Short title\n\n{short}\n" if short else "")
+
+
+def test_save_output(tmp: Path):
+    repo, _, stub = stubbed(tmp)
+    script = repo / ".claude" / "skills" / "msw-save-output" / "save-output.sh"
+    for name, short, wanted in (
+        ("sets the bare short title", "short title: Skill fixes", "short-title 1 [Skill fixes]\n"),
+        ("writes no short title without one", "", ""),
+    ):
+        document = write(tmp, "analysis.md", analysis(short))
+        done, log = stub_run(f'bash "{script}" analysis 1 x "{document}"', stub, tmp)
+        expected = "publish 1 Analysis\n" + wanted + "pipeline-state 1 Planning\nstate 1 planning\n"
+        check(f"save-output analysis {name}", done.returncode == 0 and log == expected,
+              f"exit {done.returncode}, log {log!r}, {done.stderr.strip()[:200]}")  # fmt: skip
+
+
+def test_record_approval(tmp: Path):
+    repo, job, stub = stubbed(tmp)
+    script = repo / ".claude" / "skills" / "msw-record-approval" / "record-approval.sh"
+    plan = job / "outputs" / "plan.md"
+    plan.write_text("# Plan: x\n")
+    sha = hashlib.sha256(plan.read_bytes()).hexdigest()
+    url = "https://example.invalid/issues/1#issuecomment-42"
+    package = {"user": {"login": "bee"}, "created_at": "2026-12-01T10:00:00Z", "html_url": "https://example.invalid/p"}
+    package["body"] = f"<!-- mintswarm: plan approval package -->\nPlan sha256: {sha}\n\n## Approval package: plan\n"
+    write(stub, "comments.json", [[{"user": {"login": "owner"}, "body": "approve"}, package]])
+    for name, body, refusal in (
+        ("records a bare Approve", "Approve", None),
+        ("records /approve-plan", "/approve-plan", None),
+        ("refuses another first line", "changes", "not-approve"),
+    ):
+        data = {"user": {"login": "owner", "type": "User"}, "body": body, "created_at": "2026-12-02T10:00:00Z"}
+        data["updated_at"] = data["created_at"]
+        write(stub, "comment.json", data)
+        done, log = stub_run(f'bash "{script}" 1 x "{url}" likely-safe plan', stub, tmp)
+        clean = "WATCHER-RAN" not in done.stdout + done.stderr
+        if refusal is None:
+            ok = done.returncode == 0 and clean and "<!-- mintswarm: approve-plan 42 -->" in log
+            ok = ok and f"Plan sha256: {sha}" in log and log.endswith("state 1 plan approved\nstate 1 implementing\n")
+        else:
+            ok = done.returncode == 1 and refused(done) == refusal and clean and "record" not in log
+        check(f"record-approval plan comment {name}", ok,
+              f"exit {done.returncode}, refused {refused(done)}, log {log[-200:]!r}, {done.stderr.strip()[:200]}")  # fmt: skip
+
+
 def test_coverage():
     for procedure, skill in PROCEDURES.items():
         check(f"procedure {procedure} has its skill", (SKILLS / skill / "SKILL.md").is_file(), skill)
@@ -667,6 +814,10 @@ def main() -> int:
         test_factory_branch(tmp)
         test_rename(tmp)
         test_own_helpers(tmp)
+        for test in (test_split_read, test_save_output, test_record_approval):
+            sub = tmp / test.__name__
+            sub.mkdir()
+            test(sub)
     test_structure()
     test_coverage()
     test_settings()

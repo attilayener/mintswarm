@@ -19,6 +19,8 @@
 //!   structure rules over a sha256-bound decomposition, issue document and base config.
 //! - [`plan_decision`]: the plan-approval decision, `plan-approval/decision.py`'s two layers and
 //!   mode over the same bundle, with the `decision.json` record.
+//! - [`landing_judgement`]: the landing decision's judgement layer, the landing document's
+//!   envelope read with the landing triggers, and the judged decision on the landing threshold.
 //! - [`pr_labels`]: the pull request labelling rule, the component and band labels a factory PR
 //!   should carry.
 //! - [`gate_select`]: the gate selection rule, which `pipeline.gates.run` entries a change can
@@ -53,6 +55,7 @@ pub mod gate_select;
 pub mod glob;
 pub mod io_phrase;
 pub mod json;
+pub mod landing_judgement;
 pub mod markdown;
 pub mod output;
 pub mod plan_decision;

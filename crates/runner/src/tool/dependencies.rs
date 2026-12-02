@@ -11,8 +11,12 @@
 //! HTTPS to the package registries and `api.osv.dev`, with no proxy, redirect, cookie or
 //! credential. [`advisories`] is the advisory source the dependency screen reads advisories
 //! through, with OSV as its first implementation, over that transport.
+//!
+//! [`typosquat`] is the typosquat rule both dependency screen modes apply, over a reference list
+//! given as text; `crate::popular_names` embeds the runner's copy.
 
 pub mod advisories;
 pub mod archive;
 pub mod new_packages;
 pub mod transport;
+pub mod typosquat;

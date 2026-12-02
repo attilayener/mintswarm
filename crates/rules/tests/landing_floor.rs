@@ -5,7 +5,7 @@
 //! Each test starts from a clean case, a human-approved plan whose footprint declares the one
 //! changed path, green checks and a passing review round at the head, and changes one thing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::records::{BaseRef, LandingFloorRecord, RuleResult, Verdict};
@@ -13,9 +13,12 @@ use mintswarm_rules::binding::digest;
 use mintswarm_rules::exit::Unusable;
 use mintswarm_rules::landing_floor::rules::Factor;
 use mintswarm_rules::landing_floor::{
-    self, Bundle, DIFF_RULES, DiffEntry, Floor, HUMAN_REFUSED, Item, RULES, TreeEntry,
+    self, Bundle, DIFF_RULES, DiffEntry, Floor, HUMAN_REFUSED, Hunk, Item, RULES, TreeEntry,
+    content_blobs,
 };
 use serde_json::{Value, json};
+use sha1::Sha1;
+use sha2::{Digest as _, Sha256};
 
 const BASE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const HEAD: &str = "cccccccccccccccccccccccccccccccccccccccc";
@@ -139,6 +142,7 @@ fn entry(path: &str, counts: Option<(u64, u64)>) -> DiffEntry {
         new_mode: "100644".into(),
         old_blob: BLOB_A.into(),
         new_blob: BLOB_B.into(),
+        hunks: None,
     }
 }
 
@@ -147,6 +151,28 @@ fn added(path: &str, counts: (u64, u64)) -> DiffEntry {
         old_mode: "000000".into(),
         old_blob: ZERO.into(),
         ..entry(path, Some(counts))
+    }
+}
+
+/// The git object id of a blob holding `bytes`, computed here independently of the floor:
+/// SHA-1, or SHA-256 when `wide`.
+fn git_id(bytes: &[u8], wide: bool) -> String {
+    let mut object = format!("blob {}\0", bytes.len()).into_bytes();
+    object.extend_from_slice(bytes);
+    let digest = if wide {
+        Sha256::digest(&object).to_vec()
+    } else {
+        Sha1::digest(&object).to_vec()
+    };
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hunk(old_start: u64, old_lines: u64, new_start: u64, new_lines: u64) -> Hunk {
+    Hunk {
+        old_start,
+        old_lines,
+        new_start,
+        new_lines,
     }
 }
 
@@ -162,6 +188,7 @@ struct Case {
     diff: Vec<DiffEntry>,
     added: Vec<String>,
     probes: BTreeMap<String, Vec<u8>>,
+    contents: BTreeMap<String, Vec<u8>>,
     base_root: Vec<TreeEntry>,
     base_github: BTreeMap<String, Vec<String>>,
 }
@@ -182,9 +209,41 @@ impl Case {
                 (BLOB_A.to_owned(), b"fn a() {}\n".to_vec()),
                 (BLOB_B.to_owned(), b"fn b() {}\n".to_vec()),
             ]),
+            contents: BTreeMap::new(),
             base_root: vec![tree("crates")],
             base_github: BTreeMap::new(),
         }
+    }
+
+    /// The diff becomes one entry for `path`, from `old` (`None` for an added file) to `new`,
+    /// with `hunks`, its numstat counts their totals, and its blobs probed and carried whole.
+    fn edit(mut self, path: &str, old: Option<&str>, new: &str, hunks: Vec<Hunk>) -> Self {
+        let added = hunks.iter().map(|h| h.new_lines).sum();
+        let deleted = hunks.iter().map(|h| h.old_lines).sum();
+        let new_blob = git_id(new.as_bytes(), false);
+        let mut entry = DiffEntry {
+            new_blob: new_blob.clone(),
+            hunks: Some(hunks),
+            ..entry(path, Some((added, deleted)))
+        };
+        self.probes = BTreeMap::from([(new_blob.clone(), new.as_bytes().to_vec())]);
+        self.contents = BTreeMap::from([(new_blob, new.as_bytes().to_vec())]);
+        match old {
+            Some(old) => {
+                let old_blob = git_id(old.as_bytes(), false);
+                entry.old_blob = old_blob.clone();
+                self.probes
+                    .insert(old_blob.clone(), old.as_bytes().to_vec());
+                self.contents.insert(old_blob, old.as_bytes().to_vec());
+            }
+            None => {
+                entry.old_mode = "000000".into();
+                entry.old_blob = ZERO.into();
+                self.added = vec![path.to_owned()];
+            }
+        }
+        self.diff = vec![entry];
+        self
     }
 
     fn footprint(mut self, changes: Value) -> Self {
@@ -220,6 +279,7 @@ impl Case {
             diff: self.diff.clone(),
             added: self.added.clone(),
             probes: self.probes.clone(),
+            contents: self.contents.clone(),
             base_root: self.base_root.clone(),
             base_github: self.base_github.clone(),
         }
@@ -505,6 +565,139 @@ fn an_unmeasurable_entry_is_left_out_of_the_sums() {
     let floor = case.run();
     assert_hit(&floor, "size");
     assert!(floor.record().evidence.is_empty());
+}
+
+/// The production lines the floor counted, read from its evidence under a footprint whose
+/// `production_lines` is 0 (so any production line is an overrun); 0 when there is none.
+fn production(case: Case) -> u64 {
+    let floor = case
+        .footprint(json!({ "estimated_lines": 1000, "production_lines": 0 }))
+        .run();
+    floor
+        .record()
+        .evidence
+        .iter()
+        .find_map(|line| {
+            line.strip_prefix("the diff counts ")?
+                .strip_suffix(" production lines, over the limit of 0 (production_lines 0 × lines_factor 1.15)")?
+                .parse()
+                .ok()
+        })
+        .unwrap_or(0)
+}
+
+#[test]
+fn comment_only_lines_are_not_production_lines() {
+    let old = "fn a() {}\n// old comment\nlet x = 1; // trailing\n\nfn z() {}\n";
+    let new = "fn a() {}\n// new comment\n    /// doc\nlet y = 2; // trailing\n\n\nfn z() {}\n";
+    // Deleted: a comment, a code line with a trailing comment and a blank line; added: two
+    // comments, a code line with a trailing comment and two blank lines.
+    let case = Case::new().edit(LIB, Some(old), new, vec![hunk(2, 3, 2, 5)]);
+    assert_eq!(production(case), 5);
+}
+
+#[test]
+fn block_comment_lines_are_not_production_lines() {
+    let old = "/**\n * one\n * two\n * three\n * four\n */\nfn a() {}\n";
+    let new = "/**\n * one\n * two\n * changed\n * more\n * four\n */\nfn b() {}\n";
+    // The first hunk lies inside the block, whose opener is outside it.
+    let case = Case::new().edit(
+        LIB,
+        Some(old),
+        new,
+        vec![hunk(4, 1, 4, 2), hunk(7, 1, 8, 1)],
+    );
+    assert_eq!(production(case), 2);
+}
+
+#[test]
+fn hunk_edges_map_to_the_right_lines() {
+    let start = Case::new().edit(
+        LIB,
+        Some("fn a() {}\n"),
+        "// c\nfn x() {}\nfn a() {}\n",
+        vec![hunk(0, 0, 1, 2)],
+    );
+    assert_eq!(production(start), 1);
+    let deletion = Case::new().edit(
+        LIB,
+        Some("fn a() {}\n// c\nfn b() {}\n"),
+        "fn a() {}\n",
+        vec![hunk(2, 2, 1, 0)],
+    );
+    assert_eq!(production(deletion), 1);
+    let last = Case::new().edit(
+        LIB,
+        Some("fn a() {}\n// old"),
+        "fn a() {}\nfn b() {}",
+        vec![hunk(2, 1, 2, 1)],
+    );
+    assert_eq!(production(last), 1);
+    let added = Case::new()
+        .edit(LIB, None, "// c\nfn a() {}\n", vec![hunk(0, 0, 1, 2)])
+        .footprint(json!({ "new_files": [LIB] }));
+    assert_eq!(production(added), 1);
+}
+
+#[test]
+fn the_total_still_counts_comment_lines() {
+    let old = "fn a() {}\n// old comment\nlet x = 1; // trailing\n\nfn z() {}\n";
+    let new = "fn a() {}\n// new comment\n    /// doc\nlet y = 2; // trailing\n\n\nfn z() {}\n";
+    let case = Case::new()
+        .edit(LIB, Some(old), new, vec![hunk(2, 3, 2, 5)])
+        .footprint(json!({ "estimated_lines": 1, "production_lines": 1 }));
+    assert_eq!(
+        case.run().record().evidence,
+        ["the diff counts 8 lines, over the limit of 1 (estimated_lines 1 × lines_factor 1.15)"]
+    );
+}
+
+#[test]
+fn declared_production_lines_bound_the_comment_free_count() {
+    let old = "fn a() {}\n";
+    let at_limit = "fn a() {}\n// one\nfn b() {}\n// two\nfn c() {}\n// three\n";
+    let case = |new: &str, added: u64| {
+        let mut case = Case::new()
+            .edit(LIB, Some(old), new, vec![hunk(1, 0, 2, added)])
+            .footprint(json!({ "production_lines": 2 }));
+        case.config = config("1", "judged");
+        case
+    };
+    assert!(case(at_limit, 5).run().record().evidence.is_empty());
+    let one_more_code = format!("{at_limit}fn d() {{}}\n");
+    assert_eq!(
+        case(&one_more_code, 6).run().record().evidence,
+        [
+            "the diff counts 3 production lines, over the limit of 2 (production_lines 2 × lines_factor 1)"
+        ]
+    );
+    let one_more_comment = format!("{at_limit}// four\n");
+    assert!(
+        case(&one_more_comment, 6)
+            .run()
+            .record()
+            .evidence
+            .is_empty()
+    );
+}
+
+#[test]
+fn only_regular_file_sides_are_read_for_comments() {
+    let mut case = Case::new().edit(LIB, Some("fn a() {}\n"), "// c\n", vec![hunk(1, 1, 1, 1)]);
+    case.diff[0].new_mode = "120000".into();
+    assert_eq!(production(case), 2);
+}
+
+#[test]
+fn no_hunks_count_in_full() {
+    let mut case = Case::new().edit(
+        LIB,
+        Some("fn a() {}\n"),
+        "fn a() {}\n// c\n// d\n",
+        vec![hunk(1, 0, 2, 2)],
+    );
+    case.diff[0].hunks = None;
+    assert_eq!(production(case), 2);
 }
 
 #[test]
@@ -1180,6 +1373,176 @@ fn an_inconsistent_diff_is_unusable() {
         case.unusable(),
         "the diff's added paths are not all among its changed paths"
     );
+}
+
+#[test]
+fn content_blobs_are_the_regular_files_of_production_entries() {
+    let tests = "crates/core/tests/t.rs";
+    let diff = vec![
+        entry(LIB, Some((1, 1))),
+        added("crates/core/src/new.rs", (3, 0)),
+        DiffEntry {
+            old_blob: OLD.into(),
+            new_blob: "3333333333333333333333333333333333333333".into(),
+            ..entry(tests, Some((1, 1)))
+        },
+        DiffEntry {
+            old_mode: "120000".into(),
+            old_blob: "4444444444444444444444444444444444444444".into(),
+            new_mode: "100755".into(),
+            new_blob: "5555555555555555555555555555555555555555".into(),
+            ..entry("crates/core/run.sh", Some((1, 1)))
+        },
+        DiffEntry {
+            new_mode: "160000".into(),
+            new_blob: "6666666666666666666666666666666666666666".into(),
+            old_blob: "7777777777777777777777777777777777777777".into(),
+            ..entry("vendor/sub", None)
+        },
+    ];
+    let expected: BTreeSet<String> = [
+        BLOB_A,
+        BLOB_B,
+        "5555555555555555555555555555555555555555",
+        "7777777777777777777777777777777777777777",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(content_blobs(&diff, &["**/tests/**"]), expected);
+}
+
+#[test]
+fn bound_contents_and_consistent_hunks_are_usable() {
+    let case = Case::new().edit(LIB, Some("a\nb\n"), "a\nc\n", vec![hunk(2, 1, 2, 1)]);
+    case.run();
+    let mut case = Case::new();
+    case.contents.insert(git_id(b"x", true), b"x".to_vec());
+    case.run();
+}
+
+#[test]
+fn content_that_does_not_hash_to_its_id_is_unusable() {
+    let mut case = Case::new();
+    case.contents.insert(BLOB_A.into(), b"fn a() {}\n".to_vec());
+    assert_eq!(
+        case.unusable(),
+        format!("the bundle's content for blob {BLOB_A} does not hash to its id")
+    );
+    let wide = git_id(b"x", true);
+    let mut case = Case::new();
+    case.contents.insert(wide.clone(), b"y".to_vec());
+    assert_eq!(
+        case.unusable(),
+        format!("the bundle's content for blob {wide} does not hash to its id")
+    );
+}
+
+#[test]
+fn hunks_on_an_entry_numstat_does_not_measure_are_unusable() {
+    let mut case = Case::new();
+    case.diff[0].counts = None;
+    case.diff[0].hunks = Some(vec![hunk(1, 1, 1, 1)]);
+    assert_eq!(
+        case.unusable(),
+        format!("the diff gives hunks for {LIB}, which numstat does not measure")
+    );
+}
+
+#[test]
+fn hunks_that_disagree_with_numstat_are_unusable() {
+    let mut case = Case::new().edit(LIB, Some("a\nb\n"), "a\nc\n", vec![hunk(2, 1, 2, 1)]);
+    case.diff[0].counts = Some((2, 1));
+    assert_eq!(
+        case.unusable(),
+        format!("the hunks of {LIB} do not add up to its numstat counts")
+    );
+}
+
+#[test]
+fn hunks_without_their_contents_are_unusable() {
+    let mut case = Case::new().edit(LIB, Some("a\nb\n"), "a\nc\n", vec![hunk(2, 1, 2, 1)]);
+    let old = case.diff[0].old_blob.clone();
+    case.contents.remove(&old);
+    assert_eq!(
+        case.unusable(),
+        format!("the bundle holds no content for blob {old} of {LIB}")
+    );
+}
+
+#[test]
+fn a_hunk_past_the_end_of_its_blob_is_unusable() {
+    let case = Case::new().edit(LIB, Some("a\nb\n"), "a\nc\n", vec![hunk(2, 1, 3, 1)]);
+    let new = case.diff[0].new_blob.clone();
+    assert_eq!(
+        case.unusable(),
+        format!("a hunk of {LIB} runs past the end of blob {new}")
+    );
+    let case = Case::new().edit(LIB, Some("a\nb\n"), "a\nb\nc\n", vec![hunk(3, 0, 3, 1)]);
+    let old = case.diff[0].old_blob.clone();
+    assert_eq!(
+        case.unusable(),
+        format!("a hunk of {LIB} runs past the end of blob {old}")
+    );
+    Case::new()
+        .edit(LIB, Some("a\nb\n"), "a\nb\nc\n", vec![hunk(2, 0, 3, 1)])
+        .run();
+}
+
+#[test]
+fn duplicated_or_overlapping_hunks_are_unusable() {
+    let disorder = format!("the hunks of {LIB} are not in ascending order without overlap");
+    // Twice the same added comment line: the totals match numstat (2, 0), the order does not.
+    let duplicated = Case::new().edit(
+        LIB,
+        Some("fn a() {}\n"),
+        "// c\nfn x() {}\nfn a() {}\n",
+        vec![hunk(0, 0, 1, 1), hunk(0, 0, 1, 1)],
+    );
+    assert_eq!(duplicated.unusable(), disorder);
+    let overlapping = Case::new().edit(
+        LIB,
+        Some("a\nb\nc\n"),
+        "x\ny\nz\n",
+        vec![hunk(1, 2, 1, 2), hunk(2, 1, 3, 1)],
+    );
+    assert_eq!(overlapping.unusable(), disorder);
+    let descending = Case::new().edit(
+        LIB,
+        Some("a\nb\nc\n"),
+        "x\nb\nz\n",
+        vec![hunk(3, 1, 3, 1), hunk(1, 1, 1, 1)],
+    );
+    assert_eq!(descending.unusable(), disorder);
+    let empty = Case::new().edit(
+        LIB,
+        Some("a\nb\n"),
+        "a\nc\n",
+        vec![hunk(1, 0, 1, 0), hunk(2, 1, 2, 1)],
+    );
+    assert_eq!(empty.unusable(), disorder);
+}
+
+#[test]
+fn misplaced_hunks_are_unusable() {
+    let mismatch = format!("the hunks of {LIB} do not turn its old blob into its new blob");
+    // The change is to line 3, but the hunk points at the unchanged comment on line 2.
+    let misplaced = Case::new().edit(
+        LIB,
+        Some("fn a() {}\n// c\nfn b() {}\n"),
+        "fn a() {}\n// c\nfn x() {}\n",
+        vec![hunk(2, 1, 2, 1)],
+    );
+    assert_eq!(misplaced.unusable(), mismatch);
+    // Unequal numbers of unchanged lines before the hunk.
+    let shifted = Case::new().edit(LIB, Some("a\nb\nc\n"), "a\nb\nx\n", vec![hunk(3, 1, 2, 1)]);
+    assert_eq!(shifted.unusable(), mismatch);
+    // A missing final newline is a change git puts in a hunk.
+    let newline = Case::new().edit(LIB, Some("a\nb"), "a\nb\nc\n", vec![hunk(2, 0, 3, 1)]);
+    assert_eq!(newline.unusable(), mismatch);
+    Case::new()
+        .edit(LIB, Some("a\nb"), "a\nb\nc\n", vec![hunk(2, 1, 2, 2)])
+        .run();
 }
 
 #[test]

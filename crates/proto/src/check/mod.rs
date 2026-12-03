@@ -86,6 +86,12 @@ pub enum Rule {
     MalformedSha256,
     /// A required non-zero number, such as `seq` or `lease_epoch`, is zero.
     Zero,
+    /// A field is set together with a field it excludes, such as a
+    /// `ClaimResult` that carries assignments and a `result` case.
+    Exclusive,
+    /// A field differs from another field it must equal, such as an
+    /// `AttemptSuspended` checkpoint's `attempt_id` and its event's.
+    Mismatch,
     /// A runner event sets some of its fence fields (`job_id`, `attempt_id`,
     /// `lease_epoch`) but not all of them.
     PartialFence,
@@ -110,6 +116,8 @@ impl fmt::Display for Rule {
             Rule::EmptyId => f.write_str("is an empty id"),
             Rule::MalformedSha256 => f.write_str("is not a sha256 of 64 lowercase hex characters"),
             Rule::Zero => f.write_str("is zero"),
+            Rule::Exclusive => f.write_str("is set together with a field it excludes"),
+            Rule::Mismatch => f.write_str("differs from the field it must equal"),
             Rule::PartialFence => f.write_str("is empty while other fence fields are set"),
             Rule::InvalidBranch => f.write_str("is not a valid branch name"),
             Rule::InvalidRepoKey => f.write_str("is not a valid repo key"),

@@ -9,23 +9,29 @@
 //!   `renew` is the one exception: a single statement without the lock, fenced by attempt,
 //!   epoch and an unexpired lease, which a grant under the lock makes match nothing.
 //! - **One clock.** The Postgres clock is the only clock for leases, retry backoff and the open
-//!   list. Every stamp of `lease_granted_at`, `lease_expires_at`, `not_before`, `open_since` and
-//!   `assigned_at`, and every comparison with them, is computed in SQL; the store binds only
-//!   durations. A locking transaction reads `statement_timestamp()` once, in the statement right
-//!   after the lock, keeps it as the transaction-local setting `mintswarm.clock`, in microseconds
-//!   since the Unix epoch so that it reads back exactly whatever the session's `TimeZone` and
-//!   `DateStyle`, and stamps and compares with that one instant, so a wait for the lock neither
-//!   shortens a lease nor back-dates a stamp, as `now()`, the transaction's start, would. The
-//!   lock-free `renew` and expiry probe read `statement_timestamp()`. [`PgJobQueue::plane_time`]
-//!   reads `now()` in a statement on its own, the same clock, the source of
-//!   `HeartbeatAck.plane_time`. Attempt ids are minted by Postgres in the grant.
+//!   list. Every stamp of `lease_granted_at`, `lease_expires_at`, `not_before`, `open_since`,
+//!   `assigned_at` and `last_seen`, and every comparison with them, is computed in SQL; the store
+//!   binds only durations. A locking transaction reads `statement_timestamp()` once, in the
+//!   statement right after the lock, keeps it as the transaction-local setting `mintswarm.clock`,
+//!   in microseconds since the Unix epoch so that it reads back exactly whatever the session's
+//!   `TimeZone` and `DateStyle`, and stamps and compares with that one instant, so a wait for the
+//!   lock neither shortens a lease nor back-dates a stamp, as `now()`, the transaction's start,
+//!   would. The lock-free `renew` and expiry probe read `statement_timestamp()`.
+//!   [`PgJobQueue::plane_time`] reads `now()` in a statement on its own, the same clock, the source
+//!   of `HeartbeatAck.plane_time`. Attempt ids are minted by Postgres in the grant.
 //! - **One notification.** Every locking transaction sends `NOTIFY msw_jobs` before it commits,
-//!   so listeners wake once the change is visible.
+//!   so listeners wake once the change is visible. An assigner pass that decides nothing rolls
+//!   back instead, so it wakes no one.
+//! - **Presence without the lock.** The runner presence writes and reads (`presence.rs`) are
+//!   single statements that take no lock, since presence is not queue state. They stamp
+//!   `last_seen` with `statement_timestamp()`, and notify `msw_jobs` only when an input of `fits`
+//!   changed or the runner was not live before.
 //!
 //! [`JobQueue`]: mintswarm_domain::queue::JobQueue
 
 mod locked;
 mod postgres;
+mod presence;
 mod rows;
 mod sql;
 
@@ -33,6 +39,7 @@ use std::time::Duration;
 
 pub(crate) use locked::{LockBounds, LockedTx, TxError, TxFailure};
 pub use postgres::{PgJobQueue, PgJobQueueError};
+pub use presence::{PresenceWritten, StoredPresence};
 
 /// The transaction-level advisory lock of the job queue: `b"mswmjobq"`, distinct from the
 /// leader, migration and watch-log locks.

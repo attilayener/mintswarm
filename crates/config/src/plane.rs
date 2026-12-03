@@ -1,6 +1,6 @@
 //! The control plane's settings, `mintswarm.yaml`: the address `mintswarm-server serve` listens
-//! on, the database it keeps its state in, the projects it serves, and how it polls GitHub's
-//! status page.
+//! on, the database it keeps its state in, the projects it serves, how it polls GitHub's
+//! status page, and the job queue's assignment timeout.
 //!
 //! A fixed set of environment variables overrides keys of the file, each also in a `_FILE` form
 //! that names a file holding the value. The database URL and password are secrets: neither the
@@ -19,6 +19,7 @@ use mintswarm_domain::project::{
     CodeRepository, Installation, MemoryBackend, MemoryStore, Owner, OwnerKind, ProjectMode,
     ProjectParts, ProjectRecord, Tracker, TrackerRole,
 };
+pub use mintswarm_domain::queue::DEFAULT_ASSIGNMENT_TIMEOUT;
 use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_domain::tracker::Login;
 use mintswarm_domain::vcs::BranchName;
@@ -42,6 +43,8 @@ pub const FILE_SUFFIX: &str = "_FILE";
 pub const DEFAULT_GITHUB_STATUS_INTERVAL: Duration = Duration::from_secs(60);
 /// The longest `github_status.interval`: one day.
 pub const MAX_GITHUB_STATUS_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// The longest `queue.assignment_timeout`: one day.
+pub const MAX_ASSIGNMENT_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 /// `github_status.endpoint` when absent: GitHub's status page components.
 pub const DEFAULT_GITHUB_STATUS_ENDPOINT: &str =
     "https://www.githubstatus.com/api/v2/components.json";
@@ -79,6 +82,25 @@ pub struct PlaneConfig {
     pub projects: Vec<ProjectRecord>,
     /// `github_status`: how the plane polls GitHub's status page, the defaults when absent.
     pub github_status: GithubStatusSettings,
+    /// `queue`: the job queue's settings, the defaults when absent.
+    pub queue: QueueSettings,
+}
+
+/// `queue`: the job queue's settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueSettings {
+    /// `assignment_timeout`: how long an assigned runner has to claim a job before the assigner
+    /// pass may move it, whole seconds from 1 to [`MAX_ASSIGNMENT_TIMEOUT`],
+    /// [`DEFAULT_ASSIGNMENT_TIMEOUT`] when absent.
+    pub assignment_timeout: Duration,
+}
+
+impl Default for QueueSettings {
+    fn default() -> Self {
+        Self {
+            assignment_timeout: DEFAULT_ASSIGNMENT_TIMEOUT,
+        }
+    }
 }
 
 /// `github_status`: the poll of GitHub's status page.
@@ -122,10 +144,11 @@ struct Override {
 /// `database`, a mapping of `url` (a non-empty Postgres connection string, required) and
 /// `password` (a non-empty string, optional), `projects`, a sequence of project entries, each
 /// parsed into a checked [`ProjectRecord`] with a `project_id` unique in the
-/// file, and `github_status`, a mapping of `interval` (whole seconds from 1 to
+/// file, `github_status`, a mapping of `interval` (whole seconds from 1 to
 /// [`MAX_GITHUB_STATUS_INTERVAL`], default [`DEFAULT_GITHUB_STATUS_INTERVAL`]) and `endpoint` (an
-/// absolute `http` or `https` URL, default [`DEFAULT_GITHUB_STATUS_ENDPOINT`]). Any other key is
-/// rejected. An empty text holds no keys.
+/// absolute `http` or `https` URL, default [`DEFAULT_GITHUB_STATUS_ENDPOINT`]), and `queue`, a
+/// mapping of `assignment_timeout` (whole seconds from 1 to [`MAX_ASSIGNMENT_TIMEOUT`], default
+/// [`DEFAULT_ASSIGNMENT_TIMEOUT`]). Any other key is rejected. An empty text holds no keys.
 ///
 /// A project entry is a mapping of `project_id` (required), `name`, `owner`, `weight`,
 /// `installations`, `repositories` (each with its `work_branch`), `trackers`, `locations`
@@ -165,10 +188,9 @@ pub fn load_plane_config(
         Value::Null => &empty,
         _ => return Err(Error::schema(&root, "mintswarm.yaml must be a mapping")),
     };
-    if let Some(key) = map
-        .keys()
-        .find(|key| !["listen", "database", "projects", "github_status"].contains(&key.as_str()))
-    {
+    if let Some(key) = map.keys().find(|key| {
+        !["listen", "database", "projects", "github_status", "queue"].contains(&key.as_str())
+    }) {
         return Err(Error::schema(&root.key(key), "unknown key"));
     }
     let database_path = root.key("database");
@@ -229,12 +251,44 @@ pub fn load_plane_config(
         None | Some(Value::Null) => GithubStatusSettings::default(),
         Some(value) => github_status(value, &root.key("github_status"))?,
     };
+    let queue = match map.get("queue") {
+        None | Some(Value::Null) => QueueSettings::default(),
+        Some(value) => queue(value, &root.key("queue"))?,
+    };
     Ok(PlaneConfig {
         listen,
         database: DatabaseSettings { url, password },
         projects,
         github_status,
+        queue,
     })
+}
+
+/// The `queue` mapping at `path`.
+fn queue(value: &Value, path: &Path) -> Result<QueueSettings, Error> {
+    let map = value
+        .as_object()
+        .ok_or_else(|| Error::schema(path, "must be a mapping"))?;
+    if let Some(key) = map.keys().find(|key| key.as_str() != "assignment_timeout") {
+        return Err(Error::schema(&path.key(key), "unknown key"));
+    }
+    let mut settings = QueueSettings::default();
+    if let Some(value) = map.get("assignment_timeout") {
+        settings.assignment_timeout = value
+            .as_u64()
+            .filter(|&seconds| (1..=MAX_ASSIGNMENT_TIMEOUT.as_secs()).contains(&seconds))
+            .map(Duration::from_secs)
+            .ok_or_else(|| {
+                Error::schema(
+                    &path.key("assignment_timeout"),
+                    format!(
+                        "must be whole seconds from 1 to {}",
+                        MAX_ASSIGNMENT_TIMEOUT.as_secs()
+                    ),
+                )
+            })?;
+    }
+    Ok(settings)
 }
 
 /// The `github_status` mapping at `path`.

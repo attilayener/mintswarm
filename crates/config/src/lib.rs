@@ -42,9 +42,10 @@ pub use homes::{
     home_of, leaf_paths, normalise, split,
 };
 pub use plane::{
-    DATABASE_PASSWORD_ENV, DATABASE_URL_ENV, DEFAULT_GITHUB_STATUS_ENDPOINT,
-    DEFAULT_GITHUB_STATUS_INTERVAL, DatabaseSettings, FILE_SUFFIX, GithubStatusSettings, Host,
-    LISTEN_ENV, MAX_GITHUB_STATUS_INTERVAL, PlaneConfig, Secret, load_plane_config,
+    DATABASE_PASSWORD_ENV, DATABASE_URL_ENV, DEFAULT_ASSIGNMENT_TIMEOUT,
+    DEFAULT_GITHUB_STATUS_ENDPOINT, DEFAULT_GITHUB_STATUS_INTERVAL, DatabaseSettings, FILE_SUFFIX,
+    GithubStatusSettings, Host, LISTEN_ENV, MAX_ASSIGNMENT_TIMEOUT, MAX_GITHUB_STATUS_INTERVAL,
+    PlaneConfig, QueueSettings, Secret, load_plane_config,
 };
 pub use probes::{
     DEFAULT_PROBE_TIMEOUT, DetectMethod, ProbeDefinition, ProbeOrigin, load_probe_definition,

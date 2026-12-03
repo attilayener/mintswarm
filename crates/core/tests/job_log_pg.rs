@@ -52,6 +52,12 @@ const DAY: Duration = Duration::from_secs(86_400);
 const UP: &str = include_str!("../migrations/mintswarm/migrations/20261206000000_job_log.up.sql");
 const DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261206000000_job_log.down.sql");
+/// The later migration that widens `jobs_service_kind` again: the revert test reverts it before
+/// this one and reapplies it after, since each sets the list it knew.
+const EVALUATE_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261207000000_evaluate_jobs.up.sql");
+const EVALUATE_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261207000000_evaluate_jobs.down.sql");
 
 fn pool_on(db: &TestDatabase) -> Pool {
     Pool::builder(Manager::new(db.config().clone(), NoTls))
@@ -781,10 +787,10 @@ async fn migration_reverts() {
     drop(executor);
     admin
         .batch_execute(&format!(
-            "SET search_path TO mintswarm; BEGIN; {DOWN} COMMIT;"
+            "SET search_path TO mintswarm; BEGIN; {EVALUATE_DOWN} {DOWN} COMMIT;"
         ))
         .await
-        .expect("the down migration applies");
+        .expect("the down migrations apply");
     let tables: i64 = scalar(
         &admin,
         "SELECT count(*) FROM pg_tables WHERE schemaname = 'mintswarm' \
@@ -821,9 +827,9 @@ async fn migration_reverts() {
         .await;
     assert!(refused.is_err(), "the reverted CHECKs refuse the kind");
     admin
-        .batch_execute(&format!("BEGIN; {UP} COMMIT;"))
+        .batch_execute(&format!("BEGIN; {UP} {EVALUATE_UP} COMMIT;"))
         .await
-        .expect("the up migration applies again");
+        .expect("the up migrations apply again");
     PgJobQueue::new(pool_on(&db))
         .schema_ready()
         .await

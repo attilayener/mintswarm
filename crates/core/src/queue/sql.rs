@@ -75,15 +75,17 @@ macro_rules! rfc3339 {
     };
 }
 
-/// Whether the runner `r` was seen within the liveness window of `$n` seconds at the clock.
+/// Whether the runner `r` has said hello and was seen within the liveness window of `$n`
+/// seconds at the clock. A registered runner that never said hello has no instance holding its
+/// stream, so it is not live.
 macro_rules! runner_live {
     ($clock:ident, $n:literal) => {
         concat!(
-            "r.last_seen > ",
+            "(r.last_seen > ",
             at_clock!($clock),
             " + make_interval(secs => -",
             $n,
-            "::double precision)"
+            "::double precision) AND r.connected_instance IS NOT NULL)"
         )
     };
 }
@@ -535,45 +537,45 @@ pub(super) const PRUNE_ATTEMPTS: &str = "WITH pruned AS (\
      RETURNING 1) \
      SELECT count(*) FROM pruned";
 
-/// The presence of a runner on its `Hello`, without the lock: `$1` the runner, `$2` the
-/// instance holding its stream, `$3` its project, `$4` its mode, `$5` its workers, `$6` its
-/// capabilities as JSON text, `$7` the liveness window in seconds. A new row is `online` with
-/// every worker free; an existing one keeps its state, free workers, throttle and budget.
-/// `last_seen` is stamped `statement_timestamp()`. Gives whether an input of `fits` changed or
-/// the runner was not live before, and then notifies `msw_jobs`.
+/// The presence of a registered runner on its `Hello`, without the lock, on its existing row
+/// only: `$1` the runner, `$2` the instance holding its stream, `$3` its mode, `$4` its
+/// workers, `$5` its capabilities as JSON text, `$6` the liveness window in seconds. The row
+/// keeps its project, state, throttle and budget, and its free workers, except on its first
+/// `Hello`, which frees every worker. `last_seen` is stamped `statement_timestamp()`. Gives no
+/// row, writes nothing and notifies no one for a runner that is not registered; otherwise
+/// whether an input of `fits` changed or the runner was not live before, and then notifies
+/// `msw_jobs`.
 pub(super) const PRESENCE_HELLO: &str = concat!(
     "WITH prior AS (\
-     SELECT r.project_id, r.mode, r.capabilities, ",
-    runner_live!(statement, "$7"),
+     SELECT r.runner_id, r.connected_instance, r.mode, r.capabilities, ",
+    runner_live!(statement, "$6"),
     " AS live FROM mintswarm.runners r WHERE r.runner_id = $1::text FOR UPDATE), \
      written AS (\
-     INSERT INTO mintswarm.runners (runner_id, connected_instance, last_seen, state, \
-     workers_total, workers_free, project_id, mode, capabilities) \
-     VALUES ($1::text, $2::text, statement_timestamp(), 'online', $5::integer, $5::integer, \
-     $3::text, $4::text, $6::text::jsonb) \
-     ON CONFLICT (runner_id) DO UPDATE SET connected_instance = EXCLUDED.connected_instance, \
-     last_seen = statement_timestamp(), workers_total = EXCLUDED.workers_total, \
-     project_id = EXCLUDED.project_id, mode = EXCLUDED.mode, \
-     capabilities = EXCLUDED.capabilities \
+     UPDATE mintswarm.runners r SET connected_instance = $2::text, \
+     last_seen = statement_timestamp(), workers_total = $4::integer, \
+     workers_free = CASE WHEN p.connected_instance IS NULL THEN $4::integer \
+     ELSE r.workers_free END, \
+     mode = $3::text, capabilities = $5::text::jsonb \
+     FROM prior p WHERE r.runner_id = p.runner_id \
      RETURNING 1), \
      changed AS (\
      SELECT NOT EXISTS (SELECT 1 FROM prior p WHERE p.live \
-     AND p.project_id IS NOT DISTINCT FROM $3::text AND p.mode = $4::text \
-     AND p.capabilities = $6::text::jsonb) AS changed \
+     AND p.mode = $3::text AND p.capabilities = $5::text::jsonb) AS changed \
      FROM (SELECT count(*) FROM written) AS w) \
      SELECT c.changed, CASE WHEN c.changed THEN pg_notify('msw_jobs', '') END \
-     FROM changed c"
+     FROM changed c WHERE EXISTS (SELECT 1 FROM written)"
 );
 
-/// The presence of a runner on its `Heartbeat`, without the lock, on an existing row only:
-/// `$1` the runner, `$2` the instance holding its stream, `$3` its state, `$4` and `$5` its
-/// free and total workers, `$6` its load as JSON text, `$7` its `throttled_until` as given or
-/// NULL, `$8` its kept workers' job ids, `$9` its budget as JSON text, `$10` the liveness window
-/// in seconds. A readable `throttled_until` is stored as the instant it names, an unreadable
-/// one as `infinity`, so the runner stays throttled until a readable value comes. Gives no row
-/// for an unknown runner, and otherwise whether `throttled_until` was unreadable and whether an
-/// input of `fits` changed (state, throttle, budget) or the runner was not live before, and
-/// then notifies `msw_jobs`.
+/// The presence of a runner on its `Heartbeat`, without the lock, on the existing row of a
+/// registered runner that has said hello only: `$1` the runner, `$2` the instance holding its
+/// stream, `$3` its state, `$4` and `$5` its free and total workers, `$6` its load as JSON
+/// text, `$7` its `throttled_until` as given or NULL, `$8` its kept workers' job ids, `$9` its
+/// budget as JSON text, `$10` the liveness window in seconds. A readable `throttled_until` is
+/// stored as the instant it names, an unreadable one as `infinity`, so the runner stays
+/// throttled until a readable value comes. Gives no row, writes nothing and notifies no one for
+/// an unknown runner and for a registered one that has not said hello; otherwise gives whether
+/// `throttled_until` was unreadable and whether an input of `fits` changed (state, throttle,
+/// budget) or the runner was not live before, and then notifies `msw_jobs`.
 pub(super) const PRESENCE_HEARTBEAT: &str = concat!(
     "WITH prior AS (\
      SELECT r.runner_id, r.state, ",
@@ -582,7 +584,8 @@ pub(super) const PRESENCE_HEARTBEAT: &str = concat!(
     runner_budget_exhausted!(statement),
     " AS exhausted, ",
     runner_live!(statement, "$10"),
-    " AS live FROM mintswarm.runners r WHERE r.runner_id = $1::text FOR UPDATE), \
+    " AS live FROM mintswarm.runners r \
+     WHERE r.runner_id = $1::text AND r.connected_instance IS NOT NULL FOR UPDATE), \
      written AS (\
      UPDATE mintswarm.runners r SET connected_instance = $2::text, \
      last_seen = statement_timestamp(), state = $3::text, workers_free = $4::integer, \
@@ -699,11 +702,11 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
     ", 'reassigned', $5::text::jsonb FROM mintswarm.jobs j WHERE j.id = $1"
 );
 
-/// Whether the queue's schema, as the `20261203193607_plane` migration creates it, is in place:
-/// the plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job log, the
-/// `jobs_service_kind` constraint admitting `evaluate` and `sweep_commit`, and the runners'
-/// `mode` column, with the jobs' `refused_at` column, which the `20261203193837_refused_jobs`
-/// migration adds. False until the leader has migrated.
+/// Whether the queue's schema, as the `20261203193607_plane`, `20261203193837_refused_jobs` and
+/// `20261203221632_runner_registry` migrations create it, is in place: the plane-wide jobs'
+/// `jobs_scope` constraint, the GitHub status table, the job log, the `jobs_service_kind`
+/// constraint admitting `evaluate` and `sweep_commit`, the runners' `mode` column, the jobs'
+/// `refused_at` column and the registration tokens table. False until the leader has migrated.
 pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constraint \
      WHERE conname = 'jobs_scope' AND conrelid = to_regclass('mintswarm.jobs')) \
      AND to_regclass('mintswarm.github_status_components') IS NOT NULL \
@@ -716,7 +719,8 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
          AND NOT attisdropped) \
      AND EXISTS (SELECT 1 FROM pg_attribute \
          WHERE attrelid = to_regclass('mintswarm.jobs') AND attname = 'refused_at' \
-         AND NOT attisdropped)";
+         AND NOT attisdropped) \
+     AND to_regclass('mintswarm.registration_tokens') IS NOT NULL";
 
 /// Every SQL text above, for the checks below.
 #[cfg(test)]

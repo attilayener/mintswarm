@@ -407,14 +407,21 @@ fn element_path(
     None
 }
 
+pub mod link;
+
+pub use link::PlaneLink;
+
 pub mod otlp;
 
 pub mod schema;
 
-/// The protocol's conformance scenarios and the fake plane, an in-memory
-/// `RunnerService` on loopback that runner-side code is tested against.
+/// The protocol's conformance scenarios; the fake plane, an in-memory
+/// `RunnerService` on loopback that runner-side code is tested against; and
+/// the conformance suite, which runs the scenarios' link-level cases against
+/// any [`PlaneLink`].
 #[cfg(feature = "fakes")]
 pub mod fakes {
+    pub mod conformance;
     pub mod plane;
     pub mod scenarios;
 }

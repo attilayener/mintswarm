@@ -517,6 +517,12 @@ pub(super) const LOG_RECORD: &str = "INSERT INTO mintswarm.job_attempts \
       outcome, usage) \
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::text::jsonb)";
 
+/// Locks the row of runner `$1` `FOR SHARE` and gives whether it is revoked; no row for a runner
+/// that is not registered. A revocation, which locks the row `FOR UPDATE`, therefore commits
+/// either before the transaction that took this lock reads it or after that transaction ends.
+pub(super) const SHARE_RUNNER: &str = "SELECT r.revoked_at IS NOT NULL FROM mintswarm.runners r \
+     WHERE r.runner_id = $1::text FOR SHARE";
+
 /// Renews the leases fenced by the attempts `$1` and epochs `$2` that have not expired, by `$3`
 /// seconds from the plane's clock, and gives the fences it renewed. It runs on its own, without
 /// the lock, so it reads the clock as `statement_timestamp()`.
@@ -542,14 +548,15 @@ pub(super) const PRUNE_ATTEMPTS: &str = "WITH pruned AS (\
 /// workers, `$5` its capabilities as JSON text, `$6` the liveness window in seconds. The row
 /// keeps its project, state, throttle and budget, and its free workers, except on its first
 /// `Hello`, which frees every worker. `last_seen` is stamped `statement_timestamp()`. Gives no
-/// row, writes nothing and notifies no one for a runner that is not registered; otherwise
-/// whether an input of `fits` changed or the runner was not live before, and then notifies
-/// `msw_jobs`.
+/// row, writes nothing and notifies no one for a runner that is not registered or is revoked;
+/// otherwise whether an input of `fits` changed or the runner was not live before, and then
+/// notifies `msw_jobs`.
 pub(super) const PRESENCE_HELLO: &str = concat!(
     "WITH prior AS (\
      SELECT r.runner_id, r.connected_instance, r.mode, r.capabilities, ",
     runner_live!(statement, "$6"),
-    " AS live FROM mintswarm.runners r WHERE r.runner_id = $1::text FOR UPDATE), \
+    " AS live FROM mintswarm.runners r \
+     WHERE r.runner_id = $1::text AND r.revoked_at IS NULL FOR UPDATE), \
      written AS (\
      UPDATE mintswarm.runners r SET connected_instance = $2::text, \
      last_seen = statement_timestamp(), workers_total = $4::integer, \
@@ -573,9 +580,9 @@ pub(super) const PRESENCE_HELLO: &str = concat!(
 /// budget as JSON text, `$10` the liveness window in seconds. A readable `throttled_until` is
 /// stored as the instant it names, an unreadable one as `infinity`, so the runner stays
 /// throttled until a readable value comes. Gives no row, writes nothing and notifies no one for
-/// an unknown runner and for a registered one that has not said hello; otherwise gives whether
-/// `throttled_until` was unreadable and whether an input of `fits` changed (state, throttle,
-/// budget) or the runner was not live before, and then notifies `msw_jobs`.
+/// an unknown runner, a revoked one and a registered one that has not said hello; otherwise
+/// gives whether `throttled_until` was unreadable and whether an input of `fits` changed
+/// (state, throttle, budget) or the runner was not live before, and then notifies `msw_jobs`.
 pub(super) const PRESENCE_HEARTBEAT: &str = concat!(
     "WITH prior AS (\
      SELECT r.runner_id, r.state, ",
@@ -585,7 +592,8 @@ pub(super) const PRESENCE_HEARTBEAT: &str = concat!(
     " AS exhausted, ",
     runner_live!(statement, "$10"),
     " AS live FROM mintswarm.runners r \
-     WHERE r.runner_id = $1::text AND r.connected_instance IS NOT NULL FOR UPDATE), \
+     WHERE r.runner_id = $1::text AND r.connected_instance IS NOT NULL \
+     AND r.revoked_at IS NULL FOR UPDATE), \
      written AS (\
      UPDATE mintswarm.runners r SET connected_instance = $2::text, \
      last_seen = statement_timestamp(), state = $3::text, workers_free = $4::integer, \
@@ -703,11 +711,12 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 );
 
 /// Whether the queue's schema, as the `20261203193607_plane`, `20261203193837_refused_jobs`,
-/// `20261203221632_runner_registry` and `20261203231555_pins` migrations create it, is in place:
-/// the plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job log, the
-/// `jobs_service_kind` constraint admitting `evaluate` and `sweep_commit`, the runners' `mode`
-/// column, the jobs' `refused_at` column, the registration tokens table and the pins'
-/// `job_config` table. False until the leader has migrated.
+/// `20261203221632_runner_registry`, `20261203231555_pins` and `20261204014144_runner_service`
+/// migrations create it, is in place: the plane-wide jobs' `jobs_scope` constraint, the GitHub
+/// status table, the job log, the `jobs_service_kind` constraint admitting `evaluate` and
+/// `sweep_commit`, the runners' `mode` column, the jobs' `refused_at` column, the registration
+/// tokens table, the pins' `job_config` table, the runners' `revoked_at` column and the records
+/// table. False until the leader has migrated.
 pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constraint \
      WHERE conname = 'jobs_scope' AND conrelid = to_regclass('mintswarm.jobs')) \
      AND to_regclass('mintswarm.github_status_components') IS NOT NULL \
@@ -722,7 +731,11 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
          WHERE attrelid = to_regclass('mintswarm.jobs') AND attname = 'refused_at' \
          AND NOT attisdropped) \
      AND to_regclass('mintswarm.registration_tokens') IS NOT NULL \
-     AND to_regclass('mintswarm.job_config') IS NOT NULL";
+     AND to_regclass('mintswarm.job_config') IS NOT NULL \
+     AND EXISTS (SELECT 1 FROM pg_attribute \
+         WHERE attrelid = to_regclass('mintswarm.runners') AND attname = 'revoked_at' \
+         AND NOT attisdropped) \
+     AND to_regclass('mintswarm.records') IS NOT NULL";
 
 /// Every SQL text above, for the checks below.
 #[cfg(test)]
@@ -762,6 +775,7 @@ pub(super) const ALL: &[&str] = &[
     EXPIRE,
     LOG_ENDED_ATTEMPT,
     LOG_RECORD,
+    SHARE_RUNNER,
     RENEW,
     PRUNE_ATTEMPTS,
     PRESENCE_HELLO,

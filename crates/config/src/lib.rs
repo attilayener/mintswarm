@@ -40,8 +40,8 @@ pub use documents::{
 };
 pub use homes::{
     CONFIG_FILE, DocumentKind, GLOSSARY_FILE, HOMES, Home, HomeError, LocationKind, Lookup,
-    RECORD_HOMES, SINGLE_FILES, STAGES_FILE, Scope, SplitActions, SplitDocuments, TENETS_FILE,
-    UnmappedApp, check_homes, has_home_under, home_of, leaf_paths, normalise, split,
+    RECORD_HOMES, SINGLE_FILES, STAGE_FILES, STAGES_FILE, Scope, SplitActions, SplitDocuments,
+    TENETS_FILE, UnmappedApp, check_homes, has_home_under, home_of, leaf_paths, normalise, split,
 };
 pub use plane::{
     DATABASE_PASSWORD_ENV, DATABASE_URL_ENV, DEFAULT_ASSIGNMENT_TIMEOUT,
@@ -54,8 +54,8 @@ pub use probes::{
     merge_probe_definitions,
 };
 pub use project_config::{
-    Document, DocumentSource, FileEntry, LocationReader, Pins, ProjectConfig, ProjectConfigError,
-    SingleFile, load_project_config, load_tracker_mapping,
+    Document, DocumentSource, FileEntry, LocationReader, OptionalDocument, Pins, ProjectConfig,
+    ProjectConfigError, SingleFile, load_project_config, load_tracker_mapping,
 };
 pub use record::DEFAULT_MEMORY_BRANCH;
 pub use runner::{DEFAULT_WALL_CLOCK, RunnerConfig, Stage, load_runner_config};

@@ -40,7 +40,9 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use mintswarm_config::{GithubStatusSettings, PlaneConfig, QueueSettings, Trust};
 use mintswarm_core::assigner::{ASSIGN_TICK, Assigner, AssignerReport};
+use mintswarm_core::blob::PgBlobs;
 use mintswarm_core::executor::github_status::GithubStatusPoll;
+use mintswarm_core::executor::pin::PinHandler;
 use mintswarm_core::executor::prune::{PruneAttempts, PruneJobLog, PruneRunners};
 use mintswarm_core::executor::reconcile::github::GitHubReconcileReads;
 use mintswarm_core::executor::reconcile::{Reconcile, ReconcileReads};
@@ -49,6 +51,8 @@ use mintswarm_core::executor::{ExecutorReport, Handlers, PlaneExecutor, Repeatin
 use mintswarm_core::github_status::PgGithubStatus;
 use mintswarm_core::item_dag::PgItemDag;
 use mintswarm_core::job_log::PgJobLog;
+use mintswarm_core::pins::github::GitHubPinHost;
+use mintswarm_core::pins::{PgPins, PinHost};
 use mintswarm_core::plane::{self, DatabaseConfigError, Intervals, Leader, Readiness, StartError};
 use mintswarm_core::projects::{ProjectRoutes, SharedRepository};
 use mintswarm_core::queue::PgJobQueue;
@@ -888,28 +892,56 @@ pub struct ReconcileSetup<R> {
     pub reads: Option<Arc<R>>,
 }
 
+/// What the plane executor's `pin` handler needs beside the job queue: the host it reads
+/// through and the project records it pins items of.
+#[derive(Debug)]
+pub struct PinSetup<H> {
+    /// The hosting reads; `None` when they cannot be had, as without the keeper App.
+    pub host: Option<Arc<H>>,
+    /// The projects the plane serves.
+    pub projects: Vec<ProjectRecord>,
+}
+
+/// What the plane executor's handlers need beside the job queue and its settings: the status
+/// page client of `github_status_poll`, the setup of `reconcile` and the setup of `pin`.
+#[derive(Debug)]
+pub struct HandlerSetup<R, H> {
+    /// The client `github_status_poll` reads GitHub's status page with.
+    pub status_page: StatusPageClient,
+    /// The setup of the `reconcile` handler.
+    pub reconcile: ReconcileSetup<R>,
+    /// The setup of the `pin` handler.
+    pub pins: PinSetup<H>,
+}
+
 /// Spawns the task that waits for `open`, the job queue, and then runs the instance's
 /// [`PlaneExecutor`] with the `prune_attempts` handler, the `prune_job_log` handler, which folds
-/// the job log's old attempts in the queue's database, the `prune_runners` handler, which
-/// removes the runners offline for more than 14 days, the `github_status_poll` handler, which
-/// reads the status page with `status_page` into the queue's database every
-/// `github_status.interval`, the `replan` stub handler and, when `reconcile.reads` is set, the
-/// `reconcile` handler over the queue's database. It plans the four repeating jobs, and uses the
-/// default retry settings and the default timings, listening on `database`. Without reads
-/// `reconcile` is not registered, so its jobs wait untaken and burn no attempt. Beside it, it runs
+/// the job log's old attempts in the queue's database, the `prune_runners` handler, which removes
+/// the runners offline for more than 14 days, the `github_status_poll` handler, which reads the
+/// status page with `handlers.status_page` into the queue's database every
+/// `github_status.interval`, the `replan` stub handler, when `handlers.reconcile.reads` is set, the
+/// `reconcile` handler over the queue's database, and, when `handlers.pins.host` is set, the `pin`
+/// handler, which reads through that host and keeps its pins, blobs and job-log events in the
+/// queue's database. It plans the four repeating jobs, and uses the default retry settings and the
+/// default timings, listening on `database`. Without reads `reconcile` is not registered, and
+/// without a host `pin` is not, so their jobs wait untaken and burn no attempt. Beside it, it runs
 /// the instance's [`Assigner`] every [`ASSIGN_TICK`] and on each notification, with
 /// `queue.assignment_timeout`, the default timings' lease as the liveness window and the default
 /// retry settings. Dropping the returned set aborts the task and, with it, the executor and the
 /// assigner.
-pub fn spawn_executor<R: ReconcileReads + 'static>(
+pub fn spawn_executor<R: ReconcileReads + 'static, H: PinHost + 'static>(
     open: impl Future<Output = PgJobQueue> + Send + 'static,
     database: plane::Config,
     github_status: GithubStatusSettings,
     queue_settings: QueueSettings,
-    status_page: StatusPageClient,
-    reconcile: ReconcileSetup<R>,
+    handlers: HandlerSetup<R, H>,
     report: impl Fn(&Report) + Send + Sync + 'static,
 ) -> JoinSet<()> {
+    let HandlerSetup {
+        status_page,
+        reconcile,
+        pins,
+    } = handlers;
     let report = Arc::new(report);
     let mut task = JoinSet::new();
     task.spawn(async move {
@@ -940,6 +972,18 @@ pub fn spawn_executor<R: ReconcileReads + 'static>(
                     reconcile.admission,
                     reconcile.senders,
                     reconcile.projects,
+                )),
+            );
+        }
+        if let Some(host) = pins.host {
+            handlers.insert(
+                Kind::Job(JobKind::Pin),
+                Arc::new(PinHandler::new(
+                    host,
+                    PgPins::new(queue.clone()),
+                    Arc::new(PgBlobs::new(queue.pool().clone())),
+                    PgJobLog::new(queue.pool().clone()),
+                    pins.projects,
                 )),
             );
         }
@@ -998,8 +1042,8 @@ pub fn spawn_executor<R: ReconcileReads + 'static>(
 /// Beside the host task it starts the trust loops with [`spawn_trust`], as the keeper App on
 /// [`GITHUB_API`], and the plane executor with [`spawn_executor`] once the job queue opens, which
 /// prunes the attempt log, folds the job log's old attempts, polls GitHub's status page and runs
-/// `reconcile` and `replan` jobs, beside the assigner loop under `config.queue`, and holds them
-/// until it returns.
+/// `reconcile`, `replan` and `pin` jobs, beside the assigner loop under `config.queue`, and holds
+/// them until it returns.
 ///
 /// A stop at any point returns `Ok` once the servers and the host task have stopped, within
 /// twice [`Limits::stop_deadline`] plus [`STOP_MARGIN`]. An error from the start, the server or
@@ -1060,9 +1104,9 @@ pub async fn run(
         KeyStoreEnv::from_process(),
         write_report,
     );
-    // A second keeper client for the `reconcile` reads; when it cannot be built, `spawn_trust`
-    // has already reported why.
-    let reads = if config.projects.is_empty() {
+    // A second keeper client for the `reconcile` reads and the `pin` host; when it cannot be
+    // built, `spawn_trust` has already reported why.
+    let keeper = if config.projects.is_empty() {
         None
     } else {
         keeper_tokens(
@@ -1071,7 +1115,17 @@ pub async fn run(
             KeyStoreEnv::from_process(),
         )
         .ok()
-        .map(|(tokens, bot)| Arc::new(GitHubReconcileReads::new(GITHUB_API, tokens, bot)))
+    };
+    let reads = keeper.as_ref().map(|(tokens, bot)| {
+        Arc::new(GitHubReconcileReads::new(
+            GITHUB_API,
+            Arc::clone(tokens),
+            bot.clone(),
+        ))
+    });
+    let pins = PinSetup {
+        host: keeper.map(|(tokens, bot)| Arc::new(GitHubPinHost::new(GITHUB_API, tokens, bot))),
+        projects: config.projects.clone(),
     };
     let reconcile = ReconcileSetup {
         admission: admission.clone(),
@@ -1091,8 +1145,11 @@ pub async fn run(
         database.clone(),
         config.github_status.clone(),
         config.queue.clone(),
-        status_page,
-        reconcile,
+        HandlerSetup {
+            status_page,
+            reconcile,
+            pins,
+        },
         write_report,
     );
     let mut host = tokio::spawn(host_when_open(

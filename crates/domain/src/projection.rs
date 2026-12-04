@@ -23,7 +23,8 @@ named_enum! {
     pub enum LifecycleState {
         /// An issue with no work at hand: not a mintswarm item, de-admitted, or with no own jobs.
         None => "none",
-        /// An issue whose entry job waits for its first runner.
+        /// An issue whose work has not started: its entry job `pin` is pinning it, or its
+        /// `prepare` waits for its first runner.
         Queued => "queued",
         /// An issue whose job at hand waits only on other issues.
         Blocked => "blocked",
@@ -57,7 +58,8 @@ impl LifecycleState {
 /// The value of an issue with no work at hand: not a mintswarm item, de-admitted, or with no
 /// own jobs.
 pub const NONE: &str = LifecycleState::None.as_str();
-/// The value of an issue whose entry job waits for its first runner.
+/// The value of an issue whose work has not started: its entry job `pin` is pinning it, or its
+/// `prepare` waits for its first runner.
 pub const QUEUED: &str = LifecycleState::Queued.as_str();
 /// The value of an issue whose job at hand waits only on other issues.
 pub const BLOCKED: &str = LifecycleState::Blocked.as_str();
@@ -156,7 +158,8 @@ pub const fn kind_projection(kind: Kind) -> KindProjection {
     use KindProjection::{ByReviewRound, NotProjected, Release, Value};
     match kind {
         Kind::Job(kind) => match kind {
-            JobKind::Prepare
+            JobKind::Pin
+            | JobKind::Prepare
             | JobKind::Analyse
             | JobKind::Reclassify
             | JobKind::Design
@@ -213,8 +216,8 @@ pub const fn kind_projection(kind: Kind) -> KindProjection {
 /// 3. no work item, no own jobs, or an empty frontier gives `none`;
 /// 4. when every frontier job is the blocked job of at least one edge, and every edge into a
 ///    frontier job has reason `blocked_by`, the item is `blocked`;
-/// 5. when the frontier is exactly one `prepare` never leased and with no attempts, the item
-///    is `queued`;
+/// 5. when the frontier is exactly one `pin`, whatever its lease and attempts, or exactly one
+///    `prepare` never leased and with no attempts, the item is `queued`;
 /// 6. otherwise the highest-ranked value among the frontier's jobs wins.
 ///
 /// The own jobs are those whose kind is projected. The frontier is the own jobs that no
@@ -267,9 +270,8 @@ pub fn project(view: &ItemView) -> &'static str {
         return BLOCKED;
     }
     if let [job] = frontier.as_slice()
-        && job.kind == Kind::Job(JobKind::Prepare)
-        && !job.ever_leased
-        && job.attempts == 0
+        && (job.kind == Kind::Job(JobKind::Pin)
+            || (job.kind == Kind::Job(JobKind::Prepare) && !job.ever_leased && job.attempts == 0))
     {
         return QUEUED;
     }

@@ -1,5 +1,8 @@
-//! `mintswarm-runner tool fact append [--json TEXT]`: appends one fact to the fact journal and
-//! prints its id.
+//! `mintswarm-runner tool fact append [--json TEXT] | mintswarm-runner tool fact end --run ID
+//! --outcome PATH`: `append` appends one fact to the fact journal and prints its id; `end`, in
+//! [`end`], writes a stage run's spans from its transcript.
+//!
+//! The rest of this page describes `append`.
 //!
 //! The fact is read as JSON from `--json`, or without it from the whole of stdin. It is
 //! deserialised into [`Fact`], which is the whole validation: the types
@@ -15,6 +18,9 @@
 //! Nothing is written to the journal before the line is encoded, and every refusal leaves the
 //! journal as it was, except a failed `fsync` of the day file: the whole line is written by then
 //! and may remain, so a retry may write it twice, which deduplication on read absorbs.
+//!
+//! [`dispatch`] runs `tool fact end` through [`end`], the writer of a stage run's spans, and
+//! every other command line through [`run`].
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -28,8 +34,12 @@ use serde_json::Value;
 
 use crate::journal::{self, JournalError};
 
-/// The usage line.
-pub const USAGE: &str = "usage: mintswarm-runner tool fact append [--json TEXT]";
+pub mod end;
+
+/// The usage line, printed for wrong arguments to `append` and for an unknown subcommand; it
+/// lists both subcommands, as `main.rs` does.
+pub const USAGE: &str = "usage: mintswarm-runner tool fact append [--json TEXT] | \
+                         mintswarm-runner tool fact end --run ID --outcome PATH";
 
 /// The `service.name` of the facts the runner writes.
 pub const SERVICE_NAME: &str = "mintswarm-runner";
@@ -45,6 +55,25 @@ pub fn origin() -> Origin {
             .nodename()
             .to_string_lossy()
             .into_owned(),
+    }
+}
+
+/// Runs `tool fact` on `argv`, the arguments after `tool fact`: `end ...` through [`end::run`]
+/// with `context`, anything else through [`run`] with `stdin` and the context's journal.
+pub fn dispatch(
+    argv: &[OsString],
+    stdin: &mut impl Read,
+    context: end::Context,
+    origin: &Origin,
+    clock: impl Fn() -> SystemTime,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Outcome {
+    match argv.split_first() {
+        Some((command, rest)) if command == "end" => {
+            end::run(rest, &context, origin, clock, stdout, stderr)
+        }
+        _ => run(argv, stdin, context.journal, origin, clock, stdout, stderr),
     }
 }
 

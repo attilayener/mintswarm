@@ -416,13 +416,17 @@ pub mod otlp;
 pub mod schema;
 
 /// The protocol's conformance scenarios; the fake plane, an in-memory
-/// `RunnerService` on loopback that runner-side code is tested against; and
-/// the conformance suite, which runs the scenarios' link-level cases against
-/// any [`PlaneLink`].
+/// `RunnerService` on loopback that runner-side code is tested against; the
+/// fake runner, a scripted client that the plane's stream side is tested
+/// against; the scenario driver, which runs the scenarios fake against fake;
+/// and the conformance suite, which runs the scenarios' link-level cases
+/// against any [`PlaneLink`].
 #[cfg(feature = "fakes")]
 pub mod fakes {
     pub mod conformance;
+    pub mod driver;
     pub mod plane;
+    pub mod runner;
     pub mod scenarios;
 }
 

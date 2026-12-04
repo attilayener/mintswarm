@@ -7,7 +7,8 @@ license.workspace = true
 publish = false
 
 [features]
-# The fakes of the protocol's services, such as the fake plane in `src/fakes/plane.rs`;
+# The fakes of the protocol's services, such as the fake plane in `src/fakes/plane.rs`
+# and the fake runner in `src/fakes/runner.rs`;
 # their dependencies stay out of a plain library build.
 fakes = [
     "dep:jsonwebtoken",
@@ -36,14 +37,15 @@ serde = { workspace = true }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
-# `sync` only, for the `Notify` of `PlaneLink::directive_notify`. Behind `fakes`, the fake
-# plane adds `rt`, `net`, `time` and `macros`: it binds its loopback listener, signals its
-# shutdown, and runs each `Connect` session as a task whose `select!` loop sleeps until
-# its next deadline.
+# `sync` only, for the `Notify` of `PlaneLink::directive_notify`. Behind `fakes`, the fakes
+# add `rt`, `net`, `time` and `macros`: the fake plane binds its loopback listener, signals
+# its shutdown, and runs each `Connect` session as a task whose `select!` loop sleeps until
+# its next deadline, and the fake runner runs its reader task.
 tokio = { workspace = true, features = ["sync"] }
-# Behind `fakes`: `jsonwebtoken` verifies the fake plane's runner assertions (EdDSA), and
-# `sha2` hashes the blobs the fake plane stores and the records and capability digests
-# the conformance suite in `src/fakes/conformance.rs` sends.
+# Behind `fakes`: `jsonwebtoken` verifies the runner's EdDSA assertions in the fake plane
+# and signs them in the fake runner, and `sha2` hashes the blobs the fake plane and the
+# fake runner handle and the records and capability digests the conformance suite in
+# `src/fakes/conformance.rs` sends.
 jsonwebtoken = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 

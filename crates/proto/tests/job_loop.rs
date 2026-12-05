@@ -5,9 +5,9 @@
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::job::{
     ATTEMPT_CAP, BlockReason, EscalationCause, Event, Executor, InteractionKind, JobKind, JobState,
-    WorkItemKind,
+    Kind, WorkItemKind,
 };
-use mintswarm_domain::queue::{Kind, Retries};
+use mintswarm_domain::queue::Retries;
 use mintswarm_domain::records::Mode;
 use mintswarm_proto::job::counters::{
     CounterWrite, Facts, GATE_ROUND_CAP, JobCounterWrite, JobCounters, ReleaseWrite, WorkItem,

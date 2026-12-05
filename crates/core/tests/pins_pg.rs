@@ -25,15 +25,17 @@ use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::project::record;
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RevId, WorkItemId};
-use mintswarm_domain::job::{AttemptOutcome, BlockReason, JobKind, WorkItemKind};
+use mintswarm_domain::job::{AttemptOutcome, BlockReason, JobKind, Kind, WorkItemKind};
 use mintswarm_domain::project::ProjectRecord;
-use mintswarm_domain::projection::{ItemJobs, ItemView, JobView, QUEUED, project};
-use mintswarm_domain::queue::{
-    AttemptFailure, Edge, EdgeEnd, Fenced, Holder, Job, JobQueue, Kind, LoggedOutcome, NewEdge,
-    NewJob, NewJobScope, NewWorkItem, Retries, RetryDecision, RetrySettings, TakeFilter,
-};
+use mintswarm_domain::projection::QUEUED;
+use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_proto::job::counters::WorkItem;
 use mintswarm_proto::job::planner::{PlanEnd, enter};
+use mintswarm_proto::job::projection::{ItemJobs, ItemView, JobView, project};
+use mintswarm_proto::job::queue::{
+    AttemptFailure, Edge, EdgeEnd, Fenced, Holder, Job, JobQueue, LoggedOutcome, NewEdge, NewJob,
+    NewJobScope, NewWorkItem, RetrySettings, TakeFilter,
+};
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 

@@ -6,10 +6,10 @@
 
 use super::counters::{Facts, GATE_ROUND_CAP, JobCounters, WorkItem};
 use mintswarm_domain::job::{
-    AssignReason, EscalationCause, Event, InteractionKind, JobKind, Step, WorkItemKind,
+    AssignReason, EscalationCause, Event, InteractionKind, JobKind, Kind, Step, WorkItemKind,
 };
 use mintswarm_domain::names::named_enum;
-use mintswarm_domain::queue::{Kind, Retries};
+use mintswarm_domain::queue::Retries;
 use mintswarm_domain::records::Mode;
 use std::fmt;
 use std::sync::LazyLock;
@@ -1585,9 +1585,9 @@ mod tests {
     use super::{Action, ActionClass, Guard, GuardInput, Row, Target, rows_for, table};
     use crate::job::counters::{Facts, ItemCounters, JobCounters, WorkItem};
     use mintswarm_domain::job::{
-        EscalationCause, Event, InteractionKind, JobKind, Step, WorkItemKind,
+        EscalationCause, Event, InteractionKind, JobKind, Kind, Step, WorkItemKind,
     };
-    use mintswarm_domain::queue::{Kind, Retries};
+    use mintswarm_domain::queue::Retries;
     use mintswarm_domain::records::Mode;
 
     /// A small deterministic generator, so the overlap check samples the same inputs every run.

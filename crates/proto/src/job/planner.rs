@@ -23,9 +23,9 @@ use super::table::{
 };
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::job::{
-    BlockReason, EscalationCause, Event, Executor, InteractionKind, JobKind, WorkItemKind,
+    BlockReason, EscalationCause, Event, Executor, InteractionKind, JobKind, Kind, WorkItemKind,
 };
-use mintswarm_domain::queue::{Kind, Retries};
+use mintswarm_domain::queue::Retries;
 use serde_json::{Map, Value, json};
 
 /// The payload of an `escalation` interaction job: why it was raised and the kind that `steer`
@@ -754,8 +754,8 @@ mod tests {
     use super::{PlanEnd, PlanInput, Planned, exhausted, plan};
     use crate::job::counters::{Facts, JobCounters, WorkItem};
     use crate::job::table::{Guard, Target, table};
-    use mintswarm_domain::job::{BlockReason, Event, InteractionKind, JobKind, WorkItemKind};
-    use mintswarm_domain::queue::{Kind, Retries};
+    use mintswarm_domain::job::{BlockReason, Event, InteractionKind, JobKind, Kind, WorkItemKind};
+    use mintswarm_domain::queue::Retries;
     use mintswarm_domain::records::Mode;
 
     /// Plans `row` under facts that make its guard hold, with the blocked job remaining.

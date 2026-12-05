@@ -13,7 +13,6 @@ publish = false
 fakes = [
     "dep:jsonwebtoken",
     "dep:sha2",
-    "serde/derive",
     "tokio/rt",
     "tokio/net",
     "tokio/time",
@@ -26,12 +25,17 @@ test-fixtures = []
 [dependencies]
 # `otlp` encodes and decodes `domain::facts::Fact`; the receive checks call
 # `BranchName::is_valid`, the branch-name rule; the job modules `job::table`,
-# `job::planner` and `job::counters` use the job vocabulary; also serves `tests/job_v1.rs`,
+# `job::planner` and `job::counters` use the job vocabulary, and `job::queue`,
+# `job::assignment` and `job::projection` build the queue model, the assigner rules
+# and the kind projection on the domain's ids, job vocabulary, plane types and retry
+# rule; also serves `tests/job_v1.rs`,
 # the temporary parity test against `domain::job`, and `tests/artefact_kind.rs`,
 # the drift test of the generated `ArtefactKind`.
 mintswarm-domain = { path = "../domain" }
 prost = { workspace = true }
 prost-reflect = { workspace = true, features = ["serde"] }
+# `derive` for the job modules' serialisable types, such as the runner facts in
+# `job::assignment`.
 serde = { workspace = true, features = ["derive"] }
 # For the generated JSON Schemas in `schema` and the OTLP/JSON lines of `otlp`;
 # `float_roundtrip` reads a 17-digit double back exactly.
